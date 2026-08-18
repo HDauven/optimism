@@ -77,8 +77,13 @@ where
         }
     };
 
-    let evm_factory =
-        PostExecEvmFactoryAdapter::new(FpvmOpEvmFactory::new(hint_client, oracle_client));
+    let evm_factory = PostExecEvmFactoryAdapter::new(
+        FpvmOpEvmFactory::new(hint_client, oracle_client).with_precompile_profiles(
+            boot.rollup_configs
+                .values()
+                .map(|config| (config.l2_chain_id.id(), config.dusk_precompile_profile)),
+        ),
+    );
 
     // Load in the agreed pre-state from the preimage oracle in order to determine the active
     // sub-problem.

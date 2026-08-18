@@ -5,6 +5,7 @@ use crate::fpvm_evm::precompiles::{
 };
 use alloc::{string::String, vec, vec::Vec};
 use alloy_primitives::{Address, Bytes};
+use kona_genesis::DuskPrecompileProfile;
 use kona_preimage::{HintWriterClient, PreimageOracleClient};
 use op_revm::{
     OpSpecId,
@@ -15,7 +16,8 @@ use revm::{
     handler::{EthPrecompiles, PrecompileProvider},
     interpreter::{CallInputs, Gas, InstructionResult, InterpreterResult},
     precompile::{
-        EthPrecompileResult, PrecompileError, PrecompileOutput, Precompiles, bls12_381_const, bn254,
+        EthPrecompileResult, PrecompileError, PrecompileHalt, PrecompileOutput, Precompiles,
+        bls12_381_const, bn254,
     },
     primitives::{AddressSet, hardfork::SpecId, hash_map::HashMap},
 };
@@ -29,6 +31,8 @@ pub struct OpFpvmPrecompiles<H, O> {
     accelerated_precompiles: HashMap<Address, AcceleratedPrecompileFn<H, O>>,
     /// The [`OpSpecId`] of the precompiles.
     spec: OpSpecId,
+    /// Optional chain-selected compatibility profile.
+    profile: Option<DuskPrecompileProfile>,
     /// The inner [`HintWriterClient`].
     hint_writer: H,
     /// The inner [`PreimageOracleClient`].
@@ -43,6 +47,17 @@ where
     /// Create a new precompile provider with the given [`OpSpecId`].
     #[inline]
     pub fn new_with_spec(spec: OpSpecId, hint_writer: H, oracle_reader: O) -> Self {
+        Self::new_with_spec_and_profile(spec, hint_writer, oracle_reader, None)
+    }
+
+    /// Create a provider with an optional chain-selected compatibility profile.
+    #[inline]
+    pub fn new_with_spec_and_profile(
+        spec: OpSpecId,
+        hint_writer: H,
+        oracle_reader: O,
+        profile: Option<DuskPrecompileProfile>,
+    ) -> Self {
         let precompiles = match spec {
             spec @ (OpSpecId::BEDROCK |
             OpSpecId::REGOLITH |
@@ -73,10 +88,55 @@ where
                 .map(|p| (p.address, p.precompile))
                 .collect(),
             spec,
+            profile,
             hint_writer,
             oracle_reader,
         }
     }
+}
+
+const DUSK_BN254_PAIRING_MAX_INPUT: usize = 31_296;
+const DUSK_BLS_G1_MSM_MAX_INPUT: usize = 31_200;
+const DUSK_BLS_G2_MSM_MAX_INPUT: usize = 31_104;
+const DUSK_BLS_PAIRING_MAX_INPUT: usize = 31_104;
+
+/// Returns the operation's upstream deterministic halt when the Dusk ceiling is exceeded.
+fn dusk_profile_halt(spec: OpSpecId, address: Address, input_len: usize) -> Option<PrecompileHalt> {
+    if address == bn254::pair::ADDRESS && input_len > DUSK_BN254_PAIRING_MAX_INPUT {
+        return Some(PrecompileHalt::Bn254PairLength);
+    }
+
+    let is_isthmus = spec == OpSpecId::ISTHMUS;
+    let is_jovian = matches!(spec, OpSpecId::JOVIAN | OpSpecId::KARST | OpSpecId::INTEROP);
+    if !is_isthmus && !is_jovian {
+        return None;
+    }
+
+    if address == bls12_381_const::G1_MSM_ADDRESS && input_len > DUSK_BLS_G1_MSM_MAX_INPUT {
+        let message = if is_isthmus {
+            "G1MSM input length too long for OP Stack input size limitation after the Isthmus Hardfork"
+        } else {
+            "G1MSM input length too long for OP Stack input size limitation after the Jovian Hardfork"
+        };
+        return Some(PrecompileHalt::Other(message.into()));
+    }
+    if address == bls12_381_const::G2_MSM_ADDRESS && input_len > DUSK_BLS_G2_MSM_MAX_INPUT {
+        let message = if is_isthmus {
+            "G2MSM input length too long for OP Stack input size limitation"
+        } else {
+            "G2MSM input length too long for OP Stack input size limitation after the Jovian Hardfork"
+        };
+        return Some(PrecompileHalt::Other(message.into()));
+    }
+    if address == bls12_381_const::PAIRING_ADDRESS && input_len > DUSK_BLS_PAIRING_MAX_INPUT {
+        let message = if is_isthmus {
+            "Pairing input length too long for OP Stack input size limitation"
+        } else {
+            "Pairing input length too long for OP Stack input size limitation after the Jovian Hardfork"
+        };
+        return Some(PrecompileHalt::Other(message.into()));
+    }
+    None
 }
 
 impl<CTX, H, O> PrecompileProvider<CTX> for OpFpvmPrecompiles<H, O>
@@ -92,7 +152,12 @@ where
         if spec == self.spec {
             return false;
         }
-        *self = Self::new_with_spec(spec, self.hint_writer.clone(), self.oracle_reader.clone());
+        *self = Self::new_with_spec_and_profile(
+            spec,
+            self.hint_writer.clone(),
+            self.oracle_reader.clone(),
+            self.profile,
+        );
         true
     }
 
@@ -108,21 +173,35 @@ where
             output: Bytes::new(),
         };
 
-        use revm::context::LocalContextTr;
-        let input = match &inputs.input {
-            revm::interpreter::CallInput::Bytes(bytes) => bytes.clone(),
-            revm::interpreter::CallInput::SharedBuffer(range) => context
-                .local()
-                .shared_memory_buffer_slice(range.clone())
-                .map(|b| Bytes::from(b.to_vec()))
-                .unwrap_or_default(),
+        // The profile guard deliberately runs on `CallInput::len` before materializing a shared
+        // memory input. Therefore rejection cannot allocate, emit a hint, access the oracle, or
+        // enter native execution.
+        let profile_halt = match self.profile {
+            Some(DuskPrecompileProfile::Stage0CurvesV1) => self
+                .accelerated_precompiles
+                .contains_key(&inputs.bytecode_address)
+                .then(|| dusk_profile_halt(self.spec, inputs.bytecode_address, inputs.input.len()))
+                .flatten(),
+            None => None,
         };
 
-        // Priority:
-        // 1. If the precompile has an accelerated version, use that.
-        // 2. If the precompile is not accelerated, use the default version.
-        // 3. If the precompile is not found, return None.
-        let output =
+        let output = if let Some(halt) = profile_halt {
+            PrecompileOutput::halt(halt, inputs.reservoir)
+        } else {
+            use revm::context::LocalContextTr;
+            let input = match &inputs.input {
+                revm::interpreter::CallInput::Bytes(bytes) => bytes.clone(),
+                revm::interpreter::CallInput::SharedBuffer(range) => context
+                    .local()
+                    .shared_memory_buffer_slice(range.clone())
+                    .map(|b| Bytes::from(b.to_vec()))
+                    .unwrap_or_default(),
+            };
+
+            // Priority:
+            // 1. If the precompile has an accelerated version, use that.
+            // 2. If the precompile is not accelerated, use the default version.
+            // 3. If the precompile is not found, return None.
             if let Some(accelerated) = self.accelerated_precompiles.get(&inputs.bytecode_address) {
                 let eth_result =
                     (accelerated)(&input, inputs.gas_limit, &self.hint_writer, &self.oracle_reader);
@@ -135,7 +214,8 @@ where
                 }
             } else {
                 return Ok(None);
-            };
+            }
+        };
 
         if output.is_halt() {
             result.result = if output.halt_reason().is_some_and(|r| r.is_oog()) {
@@ -321,12 +401,18 @@ where
 mod test {
     use super::*;
     use alloy_op_evm::{OpEvmContext, OpTx};
-    use kona_preimage::{HintWriterClient, PreimageOracleClient};
+    use async_trait::async_trait;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use kona_preimage::{
+        HintWriterClient, PreimageKey, PreimageOracleClient,
+        errors::{PreimageOracleError, PreimageOracleResult},
+    };
     use op_revm::{L1BlockInfo, OpSpecId, OpTransaction};
     use revm::{
         Context, MainContext, database::EmptyDB, handler::PrecompileProvider,
         interpreter::CallInput,
     };
+    use std::sync::Arc;
 
     type TestContext = OpEvmContext<EmptyDB>;
 
@@ -353,6 +439,167 @@ mod test {
             .with_cfg(revm::context::CfgEnv::new_with_spec(OpSpecId::BEDROCK))
             .with_chain(L1BlockInfo::default())
             .with_db(EmptyDB::new())
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct CountingClient {
+        hints: Arc<AtomicUsize>,
+        oracle_requests: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl HintWriterClient for CountingClient {
+        async fn write(&self, _hint: &str) -> PreimageOracleResult<()> {
+            self.hints.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl PreimageOracleClient for CountingClient {
+        async fn get(&self, _key: PreimageKey) -> PreimageOracleResult<Vec<u8>> {
+            self.oracle_requests.fetch_add(1, Ordering::SeqCst);
+            Err(PreimageOracleError::KeyNotFound)
+        }
+
+        async fn get_exact(&self, _key: PreimageKey, _buf: &mut [u8]) -> PreimageOracleResult<()> {
+            self.oracle_requests.fetch_add(1, Ordering::SeqCst);
+            Err(PreimageOracleError::KeyNotFound)
+        }
+    }
+
+    #[test]
+    fn dusk_profile_operation_boundaries_and_no_oracle_on_rejection() {
+        let cases = [
+            (bn254::pair::ADDRESS, 192, DUSK_BN254_PAIRING_MAX_INPUT),
+            (bls12_381_const::G1_MSM_ADDRESS, 160, DUSK_BLS_G1_MSM_MAX_INPUT),
+            (bls12_381_const::G2_MSM_ADDRESS, 288, DUSK_BLS_G2_MSM_MAX_INPUT),
+            (bls12_381_const::PAIRING_ADDRESS, 384, DUSK_BLS_PAIRING_MAX_INPUT),
+        ];
+
+        for (address, width, ceiling) in cases {
+            assert_eq!(dusk_profile_halt(OpSpecId::JOVIAN, address, ceiling - width), None);
+            assert_eq!(dusk_profile_halt(OpSpecId::JOVIAN, address, ceiling), None);
+            let over_limit_halt = dusk_profile_halt(OpSpecId::JOVIAN, address, ceiling + width)
+                .expect("next-aligned input must exceed the Dusk profile ceiling");
+            if address == bn254::pair::ADDRESS {
+                assert!(matches!(over_limit_halt, PrecompileHalt::Bn254PairLength));
+            } else {
+                assert!(matches!(over_limit_halt, PrecompileHalt::Other(_)));
+            }
+            assert_eq!(dusk_profile_halt(OpSpecId::JOVIAN, address, 1), None);
+
+            // Both accepted boundaries enter the installed accelerated function, which emits a
+            // hint and asks this deliberately empty oracle for the result.
+            for accepted in [ceiling - width, ceiling] {
+                let client = CountingClient::default();
+                let mut provider = OpFpvmPrecompiles::new_with_spec_and_profile(
+                    OpSpecId::JOVIAN,
+                    client.clone(),
+                    client.clone(),
+                    Some(DuskPrecompileProfile::Stage0CurvesV1),
+                );
+                let inputs = create_call_inputs(address, vec![0; accepted].into(), u64::MAX);
+                let _ = provider.run(&mut create_test_context(), &inputs);
+                assert!(client.hints.load(Ordering::SeqCst) > 0);
+                assert!(client.oracle_requests.load(Ordering::SeqCst) > 0);
+            }
+
+            let client = CountingClient::default();
+            let mut provider = OpFpvmPrecompiles::new_with_spec_and_profile(
+                OpSpecId::JOVIAN,
+                client.clone(),
+                client.clone(),
+                Some(DuskPrecompileProfile::Stage0CurvesV1),
+            );
+            let inputs = create_call_inputs(address, vec![0; ceiling + width].into(), u64::MAX);
+            let result = provider.run(&mut create_test_context(), &inputs).unwrap().unwrap();
+            assert_eq!(result.result, InstructionResult::PrecompileError);
+            assert_eq!(client.hints.load(Ordering::SeqCst), 0);
+            assert_eq!(client.oracle_requests.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn dusk_profile_preserves_malformed_disabled_and_fixed_size_paths() {
+        let variable_addresses = [
+            bn254::pair::ADDRESS,
+            bls12_381_const::G1_MSM_ADDRESS,
+            bls12_381_const::G2_MSM_ADDRESS,
+            bls12_381_const::PAIRING_ADDRESS,
+        ];
+
+        // Malformed non-aligned calls pass the profile guard and retain native validation without
+        // producing a hint or oracle request.
+        for address in variable_addresses {
+            let client = CountingClient::default();
+            let mut provider = OpFpvmPrecompiles::new_with_spec_and_profile(
+                OpSpecId::JOVIAN,
+                client.clone(),
+                client.clone(),
+                Some(DuskPrecompileProfile::Stage0CurvesV1),
+            );
+            let result = provider
+                .run(
+                    &mut create_test_context(),
+                    &create_call_inputs(address, vec![0].into(), u64::MAX),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.result, InstructionResult::PrecompileError);
+            assert_eq!(client.hints.load(Ordering::SeqCst), 0);
+            assert_eq!(client.oracle_requests.load(Ordering::SeqCst), 0);
+        }
+
+        // With the profile disabled, every next-aligned Dusk size stays on the upstream
+        // accelerated path and emits a hint before this deliberately empty oracle returns an error.
+        let disabled_cases = [
+            (bn254::pair::ADDRESS, DUSK_BN254_PAIRING_MAX_INPUT + 192),
+            (bls12_381_const::G1_MSM_ADDRESS, DUSK_BLS_G1_MSM_MAX_INPUT + 160),
+            (bls12_381_const::G2_MSM_ADDRESS, DUSK_BLS_G2_MSM_MAX_INPUT + 288),
+            (bls12_381_const::PAIRING_ADDRESS, DUSK_BLS_PAIRING_MAX_INPUT + 384),
+        ];
+        for (address, input_len) in disabled_cases {
+            let disabled = CountingClient::default();
+            let mut provider = OpFpvmPrecompiles::new_with_spec(
+                OpSpecId::JOVIAN,
+                disabled.clone(),
+                disabled.clone(),
+            );
+            let _ = provider.run(
+                &mut create_test_context(),
+                &create_call_inputs(address, vec![0; input_len].into(), u64::MAX),
+            );
+            assert!(disabled.hints.load(Ordering::SeqCst) > 0);
+            assert!(disabled.oracle_requests.load(Ordering::SeqCst) > 0);
+        }
+
+        // Fixed-size G1 addition is not guarded and follows the same accelerated path.
+        assert_eq!(
+            dusk_profile_halt(
+                OpSpecId::JOVIAN,
+                bls12_381_const::G1_ADD_ADDRESS,
+                bls12_381_const::G1_ADD_INPUT_LENGTH,
+            ),
+            None
+        );
+        let fixed = CountingClient::default();
+        let mut provider = OpFpvmPrecompiles::new_with_spec_and_profile(
+            OpSpecId::JOVIAN,
+            fixed.clone(),
+            fixed.clone(),
+            Some(DuskPrecompileProfile::Stage0CurvesV1),
+        );
+        let _ = provider.run(
+            &mut create_test_context(),
+            &create_call_inputs(
+                bls12_381_const::G1_ADD_ADDRESS,
+                vec![0; bls12_381_const::G1_ADD_INPUT_LENGTH].into(),
+                u64::MAX,
+            ),
+        );
+        assert!(fixed.hints.load(Ordering::SeqCst) > 0);
+        assert!(fixed.oracle_requests.load(Ordering::SeqCst) > 0);
     }
 
     /// A mock accelerated precompile function that returns a fixed output.

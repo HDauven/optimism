@@ -31,6 +31,38 @@ const fn default_fjord_max_sequencer_drift() -> u64 {
     FJORD_MAX_SEQUENCER_DRIFT
 }
 
+/// Stable identity of the Dusk Stage 0 curve-precompile compatibility profile.
+pub const DUSK_STAGE0_CURVES_V1: &str = "dusk-stage0-curves-v1";
+
+/// A versioned compatibility profile selected by immutable rollup configuration.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum DuskPrecompileProfile {
+    /// Restricts variable-size curve precompiles to inputs routable through the complete
+    /// Moonlight envelope.
+    #[cfg_attr(feature = "serde", serde(rename = "dusk-stage0-curves-v1"))]
+    Stage0CurvesV1,
+}
+
+impl DuskPrecompileProfile {
+    /// Returns the stable configuration identity of this profile.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stage0CurvesV1 => DUSK_STAGE0_CURVES_V1,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+fn deserialize_dusk_precompile_profile<'de, D>(
+    deserializer: D,
+) -> Result<Option<DuskPrecompileProfile>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <DuskPrecompileProfile as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
 /// The Rollup configuration.
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -62,6 +94,17 @@ pub struct RollupConfig {
     pub l1_chain_id: u64,
     /// The L2 chain ID
     pub l2_chain_id: Chain,
+    /// Optional Dusk curve-precompile compatibility profile.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            alias = "duskPrecompileProfile",
+            deserialize_with = "deserialize_dusk_precompile_profile",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub dusk_precompile_profile: Option<DuskPrecompileProfile>,
     /// Hardfork timestamps.
     #[cfg_attr(feature = "serde", serde(flatten))]
     pub hardforks: HardForkConfig,
@@ -116,6 +159,7 @@ impl<'a> arbitrary::Arbitrary<'a> for RollupConfig {
             fjord_max_sequencer_drift: u.arbitrary()?,
             l1_chain_id: u.arbitrary()?,
             l2_chain_id: u.arbitrary()?,
+            dusk_precompile_profile: None,
             hardforks: HardForkConfig::arbitrary(u)?,
             batch_inbox_address: Address::arbitrary(u)?,
             deposit_contract_address: Address::arbitrary(u)?,
@@ -143,6 +187,7 @@ impl Default for RollupConfig {
             fjord_max_sequencer_drift: FJORD_MAX_SEQUENCER_DRIFT,
             l1_chain_id: 0,
             l2_chain_id: Chain::from_id(0),
+            dusk_precompile_profile: None,
             hardforks: HardForkConfig::default(),
             batch_inbox_address: Address::ZERO,
             deposit_contract_address: Address::ZERO,
@@ -531,6 +576,37 @@ mod tests {
         let mut bytes = [0u8; 1024];
         rand::rng().fill(bytes.as_mut_slice());
         RollupConfig::arbitrary(&mut arbitrary::Unstructured::new(&bytes)).unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
+    fn test_dusk_precompile_profile_serde() {
+        let absent: RollupConfig =
+            serde_json::from_value(serde_json::to_value(RollupConfig::default()).unwrap()).unwrap();
+        assert_eq!(absent.dusk_precompile_profile, None);
+
+        let mut value = serde_json::to_value(RollupConfig::default()).unwrap();
+        value["dusk_precompile_profile"] = serde_json::json!(DUSK_STAGE0_CURVES_V1);
+        let exact: RollupConfig = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(exact.dusk_precompile_profile, Some(DuskPrecompileProfile::Stage0CurvesV1));
+
+        value.as_object_mut().unwrap().remove("dusk_precompile_profile");
+        value["duskPrecompileProfile"] = serde_json::json!(DUSK_STAGE0_CURVES_V1);
+        assert_eq!(
+            serde_json::from_value::<RollupConfig>(value.clone()).unwrap().dusk_precompile_profile,
+            Some(DuskPrecompileProfile::Stage0CurvesV1)
+        );
+
+        value["duskPrecompileProfile"] = serde_json::json!("dusk-stage0-curves-v2");
+        assert!(serde_json::from_value::<RollupConfig>(value).is_err());
+
+        let mut value = serde_json::to_value(RollupConfig::default()).unwrap();
+        value["dusk_precompile_profile"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<RollupConfig>(value).is_err());
+
+        let mut value = serde_json::to_value(RollupConfig::default()).unwrap();
+        value["duskPrecompileProfile"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<RollupConfig>(value).is_err());
     }
 
     #[test]
@@ -978,6 +1054,7 @@ mod tests {
             fjord_max_sequencer_drift: FJORD_MAX_SEQUENCER_DRIFT,
             l1_chain_id: 3151908,
             l2_chain_id: Chain::from_id(1337),
+            dusk_precompile_profile: None,
             hardforks: HardForkConfig {
                 regolith_time: Some(0),
                 canyon_time: Some(0),
