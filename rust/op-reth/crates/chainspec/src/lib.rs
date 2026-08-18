@@ -55,6 +55,7 @@ use alloy_genesis::Genesis;
 use alloy_hardforks::Hardfork;
 use alloy_primitives::{B256, U256, b256};
 use derive_more::{Constructor, Deref, From, Into};
+use op_revm::{DuskPrecompileProfile, ParseDuskPrecompileProfileError};
 use reth_chainspec::{
     BaseFeeParams, BaseFeeParamsKind, ChainSpec, ChainSpecBuilder, DepositContract,
     DisplayHardforks, EthChainSpec, EthereumHardforks, ForkFilter, ForkId, Hardforks, Head,
@@ -224,6 +225,24 @@ impl OpChainSpec {
     pub fn from_genesis(genesis: Genesis) -> Self {
         genesis.into()
     }
+
+    /// Returns the typed compatibility profile selected by the immutable genesis chain config.
+    pub fn dusk_precompile_profile(
+        &self,
+    ) -> Result<Option<DuskPrecompileProfile>, ParseDuskPrecompileProfileError> {
+        dusk_precompile_profile_from_genesis(self.genesis())
+    }
+}
+
+/// Parses the optional `duskPrecompileProfile` L2 genesis chain-config extension.
+pub fn dusk_precompile_profile_from_genesis(
+    genesis: &Genesis,
+) -> Result<Option<DuskPrecompileProfile>, ParseDuskPrecompileProfileError> {
+    let Some(value) = genesis.config.extra_fields.get("duskPrecompileProfile") else {
+        return Ok(None);
+    };
+    let value = value.as_str().ok_or(ParseDuskPrecompileProfileError)?;
+    value.parse().map(Some)
 }
 
 impl EthChainSpec for OpChainSpec {
@@ -548,6 +567,27 @@ mod tests {
     use reth_optimism_forks::{OpHardfork, OpHardforks};
 
     use crate::*;
+
+    #[test]
+    fn dusk_precompile_profile_genesis_extension_parsing() {
+        let mut genesis = Genesis::default();
+        assert_eq!(dusk_precompile_profile_from_genesis(&genesis), Ok(None));
+
+        genesis.config.extra_fields.insert(
+            "duskPrecompileProfile".to_string(),
+            serde_json::json!(DuskPrecompileProfile::Stage0CurvesV1.as_str()),
+        );
+        assert_eq!(
+            dusk_precompile_profile_from_genesis(&genesis),
+            Ok(Some(DuskPrecompileProfile::Stage0CurvesV1))
+        );
+
+        genesis.config.extra_fields.insert(
+            "duskPrecompileProfile".to_string(),
+            serde_json::json!("dusk-stage0-curves-v2"),
+        );
+        assert!(dusk_precompile_profile_from_genesis(&genesis).is_err());
+    }
 
     #[test]
     fn test_storage_root_consistency() {

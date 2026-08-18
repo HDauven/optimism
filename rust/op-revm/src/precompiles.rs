@@ -1,5 +1,5 @@
 //! Contains Optimism specific precompiles.
-use crate::OpSpecId;
+use crate::{DuskPrecompileProfile, OpSpecId};
 use revm::{
     context::Cfg,
     context_interface::ContextTr,
@@ -20,25 +20,44 @@ pub struct OpPrecompiles {
     inner: EthPrecompiles,
     /// Spec id of the precompile provider.
     spec: OpSpecId,
+    /// Optional chain-selected compatibility profile.
+    profile: Option<DuskPrecompileProfile>,
 }
 
 impl OpPrecompiles {
     /// Create a new precompile provider with the given `OpSpec`.
     #[inline]
     pub fn new_with_spec(spec: OpSpecId) -> Self {
-        let precompiles = match spec {
-            spec @ (OpSpecId::BEDROCK |
-            OpSpecId::REGOLITH |
-            OpSpecId::CANYON |
-            OpSpecId::ECOTONE) => Precompiles::new(spec.into_eth_spec().into()),
-            OpSpecId::FJORD => fjord(),
-            OpSpecId::GRANITE | OpSpecId::HOLOCENE => granite(),
-            OpSpecId::ISTHMUS => isthmus(),
-            OpSpecId::JOVIAN => jovian(),
-            OpSpecId::KARST | OpSpecId::INTEROP => karst(),
+        Self::new_with_spec_and_profile(spec, None)
+    }
+
+    /// Create a new precompile provider with an optional chain-selected compatibility profile.
+    #[inline]
+    pub fn new_with_spec_and_profile(
+        spec: OpSpecId,
+        profile: Option<DuskPrecompileProfile>,
+    ) -> Self {
+        let precompiles = match profile {
+            Some(DuskPrecompileProfile::Stage0CurvesV1) => dusk_profile(spec),
+            None => match spec {
+                spec @ (OpSpecId::BEDROCK |
+                OpSpecId::REGOLITH |
+                OpSpecId::CANYON |
+                OpSpecId::ECOTONE) => Precompiles::new(spec.into_eth_spec().into()),
+                OpSpecId::FJORD => fjord(),
+                OpSpecId::GRANITE | OpSpecId::HOLOCENE => granite(),
+                OpSpecId::ISTHMUS => isthmus(),
+                OpSpecId::JOVIAN => jovian(),
+                OpSpecId::KARST | OpSpecId::INTEROP => karst(),
+            },
         };
 
-        Self { inner: EthPrecompiles { precompiles, spec: SpecId::default() }, spec }
+        Self { inner: EthPrecompiles { precompiles, spec: SpecId::default() }, spec, profile }
+    }
+
+    /// Returns the chain-selected compatibility profile, if any.
+    pub const fn profile(&self) -> Option<DuskPrecompileProfile> {
+        self.profile
     }
 
     /// Precompiles getter.
@@ -132,6 +151,82 @@ pub fn jovian() -> &'static Precompiles {
     })
 }
 
+/// Returns the precompile set selected by the Dusk Stage 0 curve compatibility profile.
+fn dusk_profile(spec: OpSpecId) -> &'static Precompiles {
+    fn configured(base: &Precompiles, bls: Option<[Precompile; 3]>) -> Precompiles {
+        let mut precompiles = base.clone();
+        precompiles.extend([bn254_pair::DUSK_STAGE0_CURVES_V1]);
+        if let Some(bls) = bls {
+            precompiles.extend(bls);
+        }
+        precompiles
+    }
+
+    match spec {
+        spec @ (OpSpecId::BEDROCK | OpSpecId::REGOLITH | OpSpecId::CANYON | OpSpecId::ECOTONE) => {
+            static BEDROCK: OnceLock<Precompiles> = OnceLock::new();
+            static REGOLITH: OnceLock<Precompiles> = OnceLock::new();
+            static CANYON: OnceLock<Precompiles> = OnceLock::new();
+            static ECOTONE: OnceLock<Precompiles> = OnceLock::new();
+            let instance = match spec {
+                OpSpecId::BEDROCK => &BEDROCK,
+                OpSpecId::REGOLITH => &REGOLITH,
+                OpSpecId::CANYON => &CANYON,
+                OpSpecId::ECOTONE => &ECOTONE,
+                _ => unreachable!(),
+            };
+            instance.get_or_init(|| configured(Precompiles::new(spec.into_eth_spec().into()), None))
+        }
+        OpSpecId::FJORD => {
+            static INSTANCE: OnceLock<Precompiles> = OnceLock::new();
+            INSTANCE.get_or_init(|| configured(fjord(), None))
+        }
+        OpSpecId::GRANITE | OpSpecId::HOLOCENE => {
+            static INSTANCE: OnceLock<Precompiles> = OnceLock::new();
+            INSTANCE.get_or_init(|| configured(granite(), None))
+        }
+        OpSpecId::ISTHMUS => {
+            static INSTANCE: OnceLock<Precompiles> = OnceLock::new();
+            INSTANCE.get_or_init(|| {
+                configured(
+                    isthmus(),
+                    Some([
+                        bls12_381::DUSK_ISTHMUS_G1_MSM,
+                        bls12_381::DUSK_ISTHMUS_G2_MSM,
+                        bls12_381::DUSK_ISTHMUS_PAIRING,
+                    ]),
+                )
+            })
+        }
+        OpSpecId::JOVIAN => {
+            static INSTANCE: OnceLock<Precompiles> = OnceLock::new();
+            INSTANCE.get_or_init(|| {
+                configured(
+                    jovian(),
+                    Some([
+                        bls12_381::DUSK_JOVIAN_G1_MSM,
+                        bls12_381::DUSK_JOVIAN_G2_MSM,
+                        bls12_381::DUSK_JOVIAN_PAIRING,
+                    ]),
+                )
+            })
+        }
+        OpSpecId::KARST | OpSpecId::INTEROP => {
+            static INSTANCE: OnceLock<Precompiles> = OnceLock::new();
+            INSTANCE.get_or_init(|| {
+                configured(
+                    karst(),
+                    Some([
+                        bls12_381::DUSK_JOVIAN_G1_MSM,
+                        bls12_381::DUSK_JOVIAN_G2_MSM,
+                        bls12_381::DUSK_JOVIAN_PAIRING,
+                    ]),
+                )
+            })
+        }
+    }
+}
+
 impl<CTX> PrecompileProvider<CTX> for OpPrecompiles
 where
     CTX: ContextTr<Cfg: Cfg<Spec = OpSpecId>>,
@@ -143,7 +238,7 @@ where
         if spec == self.spec {
             return false;
         }
-        *self = Self::new_with_spec(spec);
+        *self = Self::new_with_spec_and_profile(spec, self.profile);
         true
     }
 
@@ -176,6 +271,27 @@ impl Default for OpPrecompiles {
 /// Bn254 pair precompile.
 pub mod bn254_pair {
     use super::*;
+
+    /// Exact maximum input routable through the Dusk Stage 0 Moonlight envelope.
+    pub const DUSK_STAGE0_MAX_INPUT_SIZE: usize = 31_296;
+    /// Bn254 pairing under the Dusk Stage 0 curve compatibility profile.
+    pub const DUSK_STAGE0_CURVES_V1: Precompile =
+        Precompile::new(PrecompileId::Bn254Pairing, bn254::pair::ADDRESS, dusk_stage0_precompile);
+
+    /// Run bn254 pairing with the Dusk Stage 0 routable-input ceiling.
+    pub fn run_pair_dusk_stage0(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
+        if input.len() > DUSK_STAGE0_MAX_INPUT_SIZE {
+            return Err(PrecompileHalt::Bn254PairLength);
+        }
+        bn254::run_pair(
+            input,
+            bn254::pair::ISTANBUL_PAIR_PER_POINT,
+            bn254::pair::ISTANBUL_PAIR_BASE,
+            gas_limit,
+        )
+    }
+
+    eth_precompile_fn!(dusk_stage0_precompile, run_pair_dusk_stage0);
 
     /// Max input size for the bn254 pair precompile.
     pub const GRANITE_MAX_INPUT_SIZE: usize = 112687;
@@ -246,6 +362,13 @@ pub mod bls12_381 {
     use super::*;
     use revm::precompile::bls12_381_const::{G1_MSM_ADDRESS, G2_MSM_ADDRESS, PAIRING_ADDRESS};
 
+    /// Exact G1 MSM ceiling under the Dusk Stage 0 curve compatibility profile.
+    pub const DUSK_G1_MSM_MAX_INPUT_SIZE: usize = 31_200;
+    /// Exact G2 MSM ceiling under the Dusk Stage 0 curve compatibility profile.
+    pub const DUSK_G2_MSM_MAX_INPUT_SIZE: usize = 31_104;
+    /// Exact BLS pairing ceiling under the Dusk Stage 0 curve compatibility profile.
+    pub const DUSK_PAIRING_MAX_INPUT_SIZE: usize = 31_104;
+
     /// Max input size for the g1 msm precompile.
     pub const ISTHMUS_G1_MSM_MAX_INPUT_SIZE: usize = 513760;
 
@@ -263,6 +386,31 @@ pub mod bls12_381 {
 
     /// Max input size for the pairing precompile after the Jovian Hardfork.
     pub const JOVIAN_PAIRING_MAX_INPUT_SIZE: usize = 156_672;
+
+    /// Dusk-profile G1 MSM preserving the Isthmus halt behavior.
+    pub const DUSK_ISTHMUS_G1_MSM: Precompile =
+        Precompile::new(PrecompileId::Bls12G1Msm, G1_MSM_ADDRESS, dusk_isthmus_g1_msm_precompile);
+    /// Dusk-profile G2 MSM preserving the Isthmus halt behavior.
+    pub const DUSK_ISTHMUS_G2_MSM: Precompile =
+        Precompile::new(PrecompileId::Bls12G2Msm, G2_MSM_ADDRESS, dusk_isthmus_g2_msm_precompile);
+    /// Dusk-profile pairing preserving the Isthmus halt behavior.
+    pub const DUSK_ISTHMUS_PAIRING: Precompile = Precompile::new(
+        PrecompileId::Bls12Pairing,
+        PAIRING_ADDRESS,
+        dusk_isthmus_pairing_precompile,
+    );
+    /// Dusk-profile G1 MSM preserving the Jovian/Karst halt behavior.
+    pub const DUSK_JOVIAN_G1_MSM: Precompile =
+        Precompile::new(PrecompileId::Bls12G1Msm, G1_MSM_ADDRESS, dusk_jovian_g1_msm_precompile);
+    /// Dusk-profile G2 MSM preserving the Jovian/Karst halt behavior.
+    pub const DUSK_JOVIAN_G2_MSM: Precompile =
+        Precompile::new(PrecompileId::Bls12G2Msm, G2_MSM_ADDRESS, dusk_jovian_g2_msm_precompile);
+    /// Dusk-profile pairing preserving the Jovian/Karst halt behavior.
+    pub const DUSK_JOVIAN_PAIRING: Precompile = Precompile::new(
+        PrecompileId::Bls12Pairing,
+        PAIRING_ADDRESS,
+        dusk_jovian_pairing_precompile,
+    );
 
     /// G1 msm precompile.
     pub const ISTHMUS_G1_MSM: Precompile =
@@ -284,12 +432,78 @@ pub mod bls12_381 {
     pub const JOVIAN_PAIRING: Precompile =
         Precompile::new(PrecompileId::Bls12Pairing, PAIRING_ADDRESS, jovian_pairing_precompile);
 
+    eth_precompile_fn!(dusk_isthmus_g1_msm_precompile, run_g1_msm_dusk_isthmus);
+    eth_precompile_fn!(dusk_isthmus_g2_msm_precompile, run_g2_msm_dusk_isthmus);
+    eth_precompile_fn!(dusk_isthmus_pairing_precompile, run_pair_dusk_isthmus);
+    eth_precompile_fn!(dusk_jovian_g1_msm_precompile, run_g1_msm_dusk_jovian);
+    eth_precompile_fn!(dusk_jovian_g2_msm_precompile, run_g2_msm_dusk_jovian);
+    eth_precompile_fn!(dusk_jovian_pairing_precompile, run_pair_dusk_jovian);
     eth_precompile_fn!(isthmus_g1_msm_precompile, run_g1_msm_isthmus);
     eth_precompile_fn!(isthmus_g2_msm_precompile, run_g2_msm_isthmus);
     eth_precompile_fn!(isthmus_pairing_precompile, run_pair_isthmus);
     eth_precompile_fn!(jovian_g1_msm_precompile, run_g1_msm_jovian);
     eth_precompile_fn!(jovian_g2_msm_precompile, run_g2_msm_jovian);
     eth_precompile_fn!(jovian_pairing_precompile, run_pair_jovian);
+
+    /// Run G1 MSM with the Dusk ceiling and Isthmus deterministic halt behavior.
+    pub fn run_g1_msm_dusk_isthmus(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
+        if input.len() > DUSK_G1_MSM_MAX_INPUT_SIZE {
+            return Err(PrecompileHalt::Other(
+                "G1MSM input length too long for OP Stack input size limitation after the Isthmus Hardfork".into(),
+            ));
+        }
+        run_g1_msm_isthmus(input, gas_limit)
+    }
+
+    /// Run G2 MSM with the Dusk ceiling and Isthmus deterministic halt behavior.
+    pub fn run_g2_msm_dusk_isthmus(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
+        if input.len() > DUSK_G2_MSM_MAX_INPUT_SIZE {
+            return Err(PrecompileHalt::Other(
+                "G2MSM input length too long for OP Stack input size limitation".into(),
+            ));
+        }
+        run_g2_msm_isthmus(input, gas_limit)
+    }
+
+    /// Run pairing with the Dusk ceiling and Isthmus deterministic halt behavior.
+    pub fn run_pair_dusk_isthmus(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
+        if input.len() > DUSK_PAIRING_MAX_INPUT_SIZE {
+            return Err(PrecompileHalt::Other(
+                "Pairing input length too long for OP Stack input size limitation".into(),
+            ));
+        }
+        run_pair_isthmus(input, gas_limit)
+    }
+
+    /// Run G1 MSM with the Dusk ceiling and Jovian/Karst deterministic halt behavior.
+    pub fn run_g1_msm_dusk_jovian(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
+        if input.len() > DUSK_G1_MSM_MAX_INPUT_SIZE {
+            return Err(PrecompileHalt::Other(
+                "G1MSM input length too long for OP Stack input size limitation after the Jovian Hardfork".into(),
+            ));
+        }
+        run_g1_msm_jovian(input, gas_limit)
+    }
+
+    /// Run G2 MSM with the Dusk ceiling and Jovian/Karst deterministic halt behavior.
+    pub fn run_g2_msm_dusk_jovian(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
+        if input.len() > DUSK_G2_MSM_MAX_INPUT_SIZE {
+            return Err(PrecompileHalt::Other(
+                "G2MSM input length too long for OP Stack input size limitation after the Jovian Hardfork".into(),
+            ));
+        }
+        run_g2_msm_jovian(input, gas_limit)
+    }
+
+    /// Run pairing with the Dusk ceiling and Jovian/Karst deterministic halt behavior.
+    pub fn run_pair_dusk_jovian(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
+        if input.len() > DUSK_PAIRING_MAX_INPUT_SIZE {
+            return Err(PrecompileHalt::Other(
+                "Pairing input length too long for OP Stack input size limitation after the Jovian Hardfork".into(),
+            ));
+        }
+        run_pair_jovian(input, gas_limit)
+    }
 
     /// Run the g1 msm precompile with Optimism input limit.
     pub fn run_g1_msm_isthmus(input: &[u8], gas_limit: u64) -> EthPrecompileResult {

@@ -12,6 +12,7 @@ pub mod fast_lz;
 pub mod handler;
 pub mod l1block;
 pub mod precompiles;
+pub mod profile;
 pub mod result;
 pub mod spec;
 pub mod transaction;
@@ -24,6 +25,7 @@ pub use api::{
 };
 pub use evm::OpEvm;
 pub use l1block::L1BlockInfo;
+pub use profile::{DUSK_STAGE0_CURVES_V1, DuskPrecompileProfile, ParseDuskPrecompileProfileError};
 pub use result::OpHaltReason;
 pub use spec::*;
 pub use transaction::{OpTransaction, error::OpTransactionError, estimate_tx_compressed_size};

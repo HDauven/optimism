@@ -1,5 +1,8 @@
 use reth_cli::chainspec::{ChainSpecParser, parse_genesis};
-use reth_optimism_chainspec::{OpChainSpec, SUPPORTED_CHAINS, generated_chain_value_parser};
+use reth_optimism_chainspec::{
+    OpChainSpec, SUPPORTED_CHAINS, dusk_precompile_profile_from_genesis,
+    generated_chain_value_parser,
+};
 use std::sync::Arc;
 
 /// Optimism chain specification parser.
@@ -25,7 +28,9 @@ pub fn chain_value_parser(s: &str) -> eyre::Result<Arc<OpChainSpec>, eyre::Error
     if let Some(op_chain_spec) = generated_chain_value_parser(s) {
         Ok(op_chain_spec)
     } else {
-        Ok(Arc::new(parse_genesis(s)?.into()))
+        let genesis = parse_genesis(s)?;
+        dusk_precompile_profile_from_genesis(&genesis)?;
+        Ok(Arc::new(genesis.into()))
     }
 }
 

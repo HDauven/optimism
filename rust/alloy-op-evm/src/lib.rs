@@ -352,7 +352,10 @@ where
 /// By default it uses [`OpTx`] which wraps [`OpTransaction<TxEnv>`] and implements
 /// the necessary foreign traits.
 #[derive(Debug)]
-pub struct OpEvmFactory<Tx = OpTx>(PhantomData<Tx>);
+pub struct OpEvmFactory<Tx = OpTx> {
+    profile: Option<op_revm::DuskPrecompileProfile>,
+    _marker: PhantomData<Tx>,
+}
 
 impl<Tx> Clone for OpEvmFactory<Tx> {
     fn clone(&self) -> Self {
@@ -364,7 +367,19 @@ impl<Tx> Copy for OpEvmFactory<Tx> {}
 
 impl<Tx> Default for OpEvmFactory<Tx> {
     fn default() -> Self {
-        Self(PhantomData)
+        Self { profile: None, _marker: PhantomData }
+    }
+}
+
+impl<Tx> OpEvmFactory<Tx> {
+    /// Creates a factory with an optional immutable chain-selected compatibility profile.
+    pub const fn new(profile: Option<op_revm::DuskPrecompileProfile>) -> Self {
+        Self { profile, _marker: PhantomData }
+    }
+
+    /// Returns the chain-selected compatibility profile, if any.
+    pub const fn profile(&self) -> Option<op_revm::DuskPrecompileProfile> {
+        self.profile
     }
 }
 
@@ -396,7 +411,7 @@ where
             .with_cfg(input.cfg_env)
             .build_op_with_inspector(NoOpInspector {})
             .with_precompiles(PrecompilesMap::from_static(
-                OpPrecompiles::new_with_spec(spec_id).precompiles(),
+                OpPrecompiles::new_with_spec_and_profile(spec_id, self.profile).precompiles(),
             ));
 
         OpEvm::new(inner, false)
@@ -418,7 +433,7 @@ where
             .with_cfg(input.cfg_env)
             .build_op_with_inspector(inspector)
             .with_precompiles(PrecompilesMap::from_static(
-                OpPrecompiles::new_with_spec(spec_id).precompiles(),
+                OpPrecompiles::new_with_spec_and_profile(spec_id, self.profile).precompiles(),
             ));
 
         OpEvm::new(inner, true)
@@ -434,7 +449,10 @@ mod tests {
         precompiles::{Precompile, PrecompileInput},
     };
     use alloy_primitives::{Signature, TxKind, U256};
-    use op_revm::precompiles::{bls12_381, bn254_pair};
+    use op_revm::{
+        DuskPrecompileProfile,
+        precompiles::{bls12_381, bn254_pair},
+    };
     use revm::{
         context::CfgEnv,
         database::{EmptyDB, InMemoryDB},
@@ -663,5 +681,210 @@ mod tests {
         });
 
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn dusk_profile_boundaries_are_installed_by_the_factory() {
+        use revm::precompile::{PrecompileStatus, bls12_381_const};
+
+        let mut profiled = OpEvmFactory::<OpTx>::new(Some(DuskPrecompileProfile::Stage0CurvesV1))
+            .create_evm(
+                EmptyDB::default(),
+                EvmEnv::new(CfgEnv::new_with_spec(OpSpecId::JOVIAN), BlockEnv::default()),
+            );
+        assert_eq!(
+            OpEvmFactory::<OpTx>::new(Some(DuskPrecompileProfile::Stage0CurvesV1)).profile(),
+            Some(DuskPrecompileProfile::Stage0CurvesV1)
+        );
+
+        let (precompiles, ctx) = (&mut profiled.inner.0.precompiles, &mut profiled.inner.0.ctx);
+        let mut run = |address, len| {
+            precompiles
+                .get(&address)
+                .expect("profiled precompile must be factory-installed")
+                .call(PrecompileInput {
+                    data: &vec![0; len],
+                    gas: u64::MAX,
+                    reservoir: 0,
+                    caller: Address::ZERO,
+                    value: U256::ZERO,
+                    is_static: false,
+                    target_address: Address::ZERO,
+                    bytecode_address: address,
+                    internals: EvmInternals::from_context(ctx),
+                })
+                .unwrap()
+        };
+
+        let cases = [
+            (*bn254_pair::DUSK_STAGE0_CURVES_V1.address(), 192, 31_296),
+            (bls12_381_const::G1_MSM_ADDRESS, 160, 31_200),
+            (bls12_381_const::G2_MSM_ADDRESS, 288, 31_104),
+            (bls12_381_const::PAIRING_ADDRESS, 384, 31_104),
+        ];
+        for (address, width, ceiling) in cases {
+            assert!(run(address, ceiling - width).is_success());
+            assert!(run(address, ceiling).is_success());
+            let over = run(address, ceiling + width);
+            match address {
+                address if address == *bn254_pair::DUSK_STAGE0_CURVES_V1.address() => assert!(
+                    matches!(over.status, PrecompileStatus::Halt(PrecompileHalt::Bn254PairLength))
+                ),
+                _ => {
+                    assert!(matches!(over.status, PrecompileStatus::Halt(PrecompileHalt::Other(_))))
+                }
+            }
+
+            // Non-aligned malformed input retains the operation's upstream halt category.
+            let malformed = run(address, 1);
+            match address {
+                address if address == *bn254_pair::DUSK_STAGE0_CURVES_V1.address() => {
+                    assert!(matches!(
+                        malformed.status,
+                        PrecompileStatus::Halt(PrecompileHalt::Bn254PairLength)
+                    ))
+                }
+                address if address == bls12_381_const::G1_MSM_ADDRESS => assert!(matches!(
+                    malformed.status,
+                    PrecompileStatus::Halt(PrecompileHalt::Bls12381G1MsmInputLength)
+                )),
+                address if address == bls12_381_const::G2_MSM_ADDRESS => assert!(matches!(
+                    malformed.status,
+                    PrecompileStatus::Halt(PrecompileHalt::Bls12381G2MsmInputLength)
+                )),
+                _ => assert!(matches!(
+                    malformed.status,
+                    PrecompileStatus::Halt(PrecompileHalt::Bls12381PairingInputLength)
+                )),
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_profile_and_fixed_size_precompiles_preserve_upstream_behavior() {
+        use revm::precompile::{PrecompileStatus, bls12_381_const};
+
+        let make_evm = |profile| {
+            OpEvmFactory::<OpTx>::new(profile).create_evm(
+                EmptyDB::default(),
+                EvmEnv::new(CfgEnv::new_with_spec(OpSpecId::JOVIAN), BlockEnv::default()),
+            )
+        };
+        let mut upstream = make_evm(None);
+        let mut profiled = make_evm(Some(DuskPrecompileProfile::Stage0CurvesV1));
+
+        // Every next-aligned Dusk rejection remains below the upstream Jovian/Karst ceiling.
+        let upstream_cases = [
+            (*bn254_pair::DUSK_STAGE0_CURVES_V1.address(), 31_488),
+            (bls12_381_const::G1_MSM_ADDRESS, 31_360),
+            (bls12_381_const::G2_MSM_ADDRESS, 31_392),
+            (bls12_381_const::PAIRING_ADDRESS, 31_488),
+        ];
+        for (address, len) in upstream_cases {
+            let (precompiles, ctx) = (&mut upstream.inner.0.precompiles, &mut upstream.inner.0.ctx);
+            let output = precompiles
+                .get(&address)
+                .unwrap()
+                .call(PrecompileInput {
+                    data: &vec![0; len],
+                    gas: u64::MAX,
+                    reservoir: 0,
+                    caller: Address::ZERO,
+                    value: U256::ZERO,
+                    is_static: false,
+                    target_address: Address::ZERO,
+                    bytecode_address: address,
+                    internals: EvmInternals::from_context(ctx),
+                })
+                .unwrap();
+            assert_eq!(output.status, PrecompileStatus::Success);
+        }
+
+        // G1 addition is fixed-size and is byte-for-byte unchanged by the profile map overlay.
+        let address = bls12_381_const::G1_ADD_ADDRESS;
+        let input = vec![0; bls12_381_const::G1_ADD_INPUT_LENGTH];
+        let execute = |evm: &mut OpEvm<EmptyDB, NoOpInspector, PrecompilesMap, OpTx>| {
+            let (precompiles, ctx) = (&mut evm.inner.0.precompiles, &mut evm.inner.0.ctx);
+            precompiles
+                .get(&address)
+                .unwrap()
+                .call(PrecompileInput {
+                    data: &input,
+                    gas: u64::MAX,
+                    reservoir: 0,
+                    caller: Address::ZERO,
+                    value: U256::ZERO,
+                    is_static: false,
+                    target_address: Address::ZERO,
+                    bytecode_address: address,
+                    internals: EvmInternals::from_context(ctx),
+                })
+                .unwrap()
+        };
+        assert_eq!(execute(&mut upstream), execute(&mut profiled));
+    }
+
+    #[test]
+    fn dusk_profile_parity_export_from_factory_provider() {
+        use revm::precompile::PrecompileStatus;
+
+        const GAS_LIMIT: u64 = 100_000_000;
+        let make_evm = |profile| {
+            OpEvmFactory::<OpTx>::new(profile).create_evm(
+                EmptyDB::default(),
+                EvmEnv::new(CfgEnv::new_with_spec(OpSpecId::JOVIAN), BlockEnv::default()),
+            )
+        };
+        let mut profiled = make_evm(Some(DuskPrecompileProfile::Stage0CurvesV1));
+        let mut upstream = make_evm(None);
+        let operations = [
+            ("bn254_pairing", *bn254_pair::DUSK_STAGE0_CURVES_V1.address(), 192, 31_296),
+            ("bls12_381_g1_msm", revm::precompile::bls12_381_const::G1_MSM_ADDRESS, 160, 31_200),
+            ("bls12_381_g2_msm", revm::precompile::bls12_381_const::G2_MSM_ADDRESS, 288, 31_104),
+            ("bls12_381_pairing", revm::precompile::bls12_381_const::PAIRING_ADDRESS, 384, 31_104),
+        ];
+
+        let emit = |evm: &mut OpEvm<EmptyDB, NoOpInspector, PrecompilesMap, OpTx>,
+                    operation: &str,
+                    case: &str,
+                    profile: &str,
+                    address: Address,
+                    input_len: usize| {
+            let input = vec![0; input_len];
+            let (precompiles, ctx) = (&mut evm.inner.0.precompiles, &mut evm.inner.0.ctx);
+            let output = precompiles
+                .get(&address)
+                .expect("parity precompile must be factory-installed")
+                .call(PrecompileInput {
+                    data: &input,
+                    gas: GAS_LIMIT,
+                    reservoir: 0,
+                    caller: Address::ZERO,
+                    value: U256::ZERO,
+                    is_static: false,
+                    target_address: Address::ZERO,
+                    bytecode_address: address,
+                    internals: EvmInternals::from_context(ctx),
+                })
+                .unwrap();
+            let status = match output.status {
+                PrecompileStatus::Success => "success",
+                PrecompileStatus::Revert => "revert",
+                PrecompileStatus::Halt(_) => "precompile_error",
+            };
+            println!(
+                "DUSK_PARITY {{\"operation\":\"{operation}\",\"case\":\"{case}\",\"profile\":\"{profile}\",\"input_len\":{input_len},\"status\":\"{status}\",\"output\":\"0x{}\",\"gas_used\":{}}}",
+                alloy_primitives::hex::encode(output.bytes),
+                output.gas_used,
+            );
+        };
+
+        for (operation, address, width, ceiling) in operations {
+            emit(&mut profiled, operation, "below", "enabled", address, ceiling - width);
+            emit(&mut profiled, operation, "ceiling", "enabled", address, ceiling);
+            emit(&mut profiled, operation, "above", "enabled", address, ceiling + width);
+            emit(&mut profiled, operation, "malformed", "enabled", address, 1);
+            emit(&mut upstream, operation, "above", "disabled", address, ceiling + width);
+        }
     }
 }

@@ -21,6 +21,7 @@ reth-network-peers.workspace = true
 # op-reth
 reth-optimism-forks.workspace = true
 reth-optimism-primitives = { workspace = true, features = ["serde"] }
+op-revm.workspace = true
 
 # ethereum
 alloy-chains.workspace = true
@@ -73,6 +74,7 @@ std = [
     "alloy-primitives/std",
     "alloy-eips/std",
     "op-alloy-rpc-types/std",
+    "op-revm/std",
     "reth-chainspec/std",
     "reth-ethereum-forks/std",
     "reth-primitives-traits/std",
