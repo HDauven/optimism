@@ -248,6 +248,82 @@ func TestGetAllGamesAtOrAfter(t *testing.T) {
 	}
 }
 
+func TestGetGamesAtOrAfterUsesBoundedTypePages(t *testing.T) {
+	for _, version := range factoryVersions {
+		t.Run(version.String(), func(t *testing.T) {
+			blockHash := common.Hash{0xbb, 0xcf}
+			gameType := gameTypes.CannonGameType
+			stubRpc, factory := setupDisputeGameFactorySearchTest(t, version, []gameTypes.GameType{gameType}, 2)
+			stubRpc.SetResponse(factoryAddr, methodGameCount, rpcblock.ByHash(blockHash), nil, []interface{}{big.NewInt(6)})
+
+			game5 := gameTypes.GameMetadata{Index: 5, GameType: uint32(gameType), Timestamp: 105, Proxy: common.Address{5}}
+			game3 := gameTypes.GameMetadata{Index: 3, GameType: uint32(gameType), Timestamp: 103, Proxy: common.Address{3}}
+			game1 := gameTypes.GameMetadata{Index: 1, GameType: uint32(gameType), Timestamp: 101, Proxy: common.Address{1}}
+			expectFindLatestGames(stubRpc, blockHash, gameType, 5, 2, []gameTypes.GameMetadata{game5, game3})
+			expectFindLatestGames(stubRpc, blockHash, gameType, 2, 2, []gameTypes.GameMetadata{game1})
+
+			games, err := factory.GetGamesAtOrAfter(context.Background(), blockHash, 102)
+			require.NoError(t, err)
+			require.Equal(t, []gameTypes.GameMetadata{game5, game3}, games)
+		})
+	}
+}
+
+func TestGetGamesAtOrAfterMergesConfiguredTypes(t *testing.T) {
+	for _, version := range factoryVersions {
+		t.Run(version.String(), func(t *testing.T) {
+			blockHash := common.Hash{0xbb, 0xd0}
+			typeA := gameTypes.CannonGameType
+			typeB := gameTypes.PermissionedGameType
+			stubRpc, factory := setupDisputeGameFactorySearchTest(t, version, []gameTypes.GameType{typeA, typeB, typeA}, 2)
+			stubRpc.SetResponse(factoryAddr, methodGameCount, rpcblock.ByHash(blockHash), nil, []interface{}{big.NewInt(4)})
+
+			game3 := gameTypes.GameMetadata{Index: 3, GameType: uint32(typeA), Timestamp: 103, Proxy: common.Address{3}}
+			game1 := gameTypes.GameMetadata{Index: 1, GameType: uint32(typeA), Timestamp: 101, Proxy: common.Address{1}}
+			game2 := gameTypes.GameMetadata{Index: 2, GameType: uint32(typeB), Timestamp: 102, Proxy: common.Address{2}}
+			game0 := gameTypes.GameMetadata{Index: 0, GameType: uint32(typeB), Timestamp: 100, Proxy: common.Address{0}}
+			expectFindLatestGames(stubRpc, blockHash, typeA, 3, 2, []gameTypes.GameMetadata{game3, game1})
+			expectFindLatestGames(stubRpc, blockHash, typeA, 0, 2, nil)
+			expectFindLatestGames(stubRpc, blockHash, typeB, 3, 2, []gameTypes.GameMetadata{game2, game0})
+
+			games, err := factory.GetGamesAtOrAfter(context.Background(), blockHash, 100)
+			require.NoError(t, err)
+			require.Equal(t, []gameTypes.GameMetadata{game3, game2, game1, game0}, games)
+		})
+	}
+}
+
+func TestGetGamesAtOrAfterRejectsMalformedSearchResults(t *testing.T) {
+	for _, version := range factoryVersions {
+		t.Run(version.String(), func(t *testing.T) {
+			blockHash := common.Hash{0xbb, 0xd1}
+			gameType := gameTypes.CannonGameType
+			stubRpc, factory := setupDisputeGameFactorySearchTest(t, version, []gameTypes.GameType{gameType}, 2)
+			stubRpc.SetResponse(factoryAddr, methodGameCount, rpcblock.ByHash(blockHash), nil, []interface{}{big.NewInt(4)})
+
+			wrongType := gameTypes.GameMetadata{Index: 3, GameType: uint32(gameTypes.PermissionedGameType), Timestamp: 103}
+			expectFindLatestGames(stubRpc, blockHash, gameType, 3, 2, []gameTypes.GameMetadata{wrongType})
+
+			_, err := factory.GetGamesAtOrAfter(context.Background(), blockHash, 0)
+			require.ErrorContains(t, err, "returned game type")
+		})
+
+		t.Run(version.String()+"-index-order", func(t *testing.T) {
+			blockHash := common.Hash{0xbb, 0xd2}
+			gameType := gameTypes.CannonGameType
+			stubRpc, factory := setupDisputeGameFactorySearchTest(t, version, []gameTypes.GameType{gameType}, 2)
+			stubRpc.SetResponse(factoryAddr, methodGameCount, rpcblock.ByHash(blockHash), nil, []interface{}{big.NewInt(4)})
+
+			game2 := gameTypes.GameMetadata{Index: 2, GameType: uint32(gameType), Timestamp: 102}
+			game3 := gameTypes.GameMetadata{Index: 3, GameType: uint32(gameType), Timestamp: 103}
+			expectFindLatestGames(stubRpc, blockHash, gameType, 3, 2, []gameTypes.GameMetadata{game2, game3})
+
+			_, err := factory.GetGamesAtOrAfter(context.Background(), blockHash, 0)
+			require.ErrorContains(t, err, "non-descending index")
+		})
+	}
+}
+
 func TestGetGameFromParameters(t *testing.T) {
 	for _, version := range factoryVersions {
 		t.Run(version.String(), func(t *testing.T) {
@@ -516,6 +592,56 @@ func setupDisputeGameFactoryTest(t *testing.T, version factoryContractVersion) (
 	factory, err := NewDisputeGameFactoryContract(context.Background(), metrics.NoopContractMetrics, factoryAddr, caller)
 	require.NoError(t, err)
 	return stubRpc, factory
+}
+
+func setupDisputeGameFactorySearchTest(
+	t *testing.T,
+	version factoryContractVersion,
+	configuredGameTypes []gameTypes.GameType,
+	pageSize uint64,
+) (*batchingTest.AbiBasedRpc, *DisputeGameFactoryContract) {
+	stubRpc := batchingTest.NewAbiBasedRpc(t, factoryAddr, version.loadAbi())
+	caller := batching.NewMultiCaller(stubRpc, batchSize)
+	stubRpc.SetResponse(factoryAddr, methodVersion, rpcblock.Latest, []interface{}{}, []interface{}{version.version})
+	factory, err := NewDisputeGameFactoryContractWithSearch(
+		context.Background(),
+		metrics.NoopContractMetrics,
+		factoryAddr,
+		caller,
+		configuredGameTypes,
+		pageSize,
+	)
+	require.NoError(t, err)
+	return stubRpc, factory
+}
+
+func expectFindLatestGames(
+	stubRpc *batchingTest.AbiBasedRpc,
+	blockHash common.Hash,
+	gameType gameTypes.GameType,
+	start uint64,
+	pageSize uint64,
+	games []gameTypes.GameMetadata,
+) {
+	results := make([]gameSearchResult, 0, len(games))
+	for _, game := range games {
+		var metadata [32]byte
+		binary.BigEndian.PutUint32(metadata[:4], game.GameType)
+		binary.BigEndian.PutUint64(metadata[4:12], game.Timestamp)
+		copy(metadata[12:], game.Proxy[:])
+		results = append(results, gameSearchResult{
+			Index:     new(big.Int).SetUint64(game.Index),
+			Metadata:  metadata,
+			Timestamp: game.Timestamp,
+		})
+	}
+	stubRpc.SetResponse(
+		factoryAddr,
+		methodFindLatestGames,
+		rpcblock.ByHash(blockHash),
+		[]interface{}{gameType, new(big.Int).SetUint64(start), new(big.Int).SetUint64(pageSize)},
+		[]interface{}{results},
+	)
 }
 
 func setupDisputeGame(rpc *batchingTest.AbiBasedRpc, gameAddr common.Address, gameType gameTypes.GameType) {

@@ -162,6 +162,15 @@ func TestL1EthRpcRequired(t *testing.T) {
 	require.ErrorIs(t, config.Check(), ErrMissingL1EthRPC)
 }
 
+func TestGameDiscoveryPageSize(t *testing.T) {
+	config := validConfig(t, gameTypes.CannonGameType)
+	config.GameDiscoveryPageSize = MaxGameDiscoveryPageSize
+	require.NoError(t, config.Check())
+
+	config.GameDiscoveryPageSize++
+	require.ErrorIs(t, config.Check(), ErrGameDiscoveryPageSizeTooLarge)
+}
+
 func TestL1EthRpcKindRequired(t *testing.T) {
 	config := validConfig(t, gameTypes.CannonGameType)
 	config.L1RPCKind = ""

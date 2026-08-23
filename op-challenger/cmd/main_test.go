@@ -839,6 +839,23 @@ func TestGameWindow(t *testing.T) {
 	})
 }
 
+func TestGameDiscoveryPageSize(t *testing.T) {
+	t.Run("UsesLegacyDiscoveryByDefault", func(t *testing.T) {
+		cfg := configForArgs(t, addRequiredArgs(gameTypes.AlphabetGameType))
+		require.Zero(t, cfg.GameDiscoveryPageSize)
+	})
+
+	t.Run("AcceptsBoundedPage", func(t *testing.T) {
+		cfg := configForArgs(t, addRequiredArgs(gameTypes.AlphabetGameType, "--game-discovery-page-size=64"))
+		require.Equal(t, uint64(64), cfg.GameDiscoveryPageSize)
+	})
+
+	t.Run("RejectsOversizedPage", func(t *testing.T) {
+		_, _, err := dryRunWithArgs(addRequiredArgs(gameTypes.AlphabetGameType, "--game-discovery-page-size=129"))
+		require.ErrorIs(t, err, config.ErrGameDiscoveryPageSizeTooLarge)
+	})
+}
+
 func TestUnsafeAllowInvalidPrestate(t *testing.T) {
 	t.Run("DefaultsToFalse", func(t *testing.T) {
 		cfg := configForArgs(t, addRequiredArgsExcept(gameTypes.AlphabetGameType, "--unsafe-allow-invalid-prestate"))
