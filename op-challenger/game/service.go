@@ -202,8 +202,14 @@ func (s *Service) initMetricsServer(cfg *opmetrics.CLIConfig) error {
 }
 
 func (s *Service) initFactoryContract(ctx context.Context, cfg *config.Config) error {
-	factoryContract, err := contracts.NewDisputeGameFactoryContract(ctx, s.metrics, cfg.GameFactoryAddress,
-		batching.NewMultiCaller(s.l1RPC, batching.DefaultBatchSize))
+	factoryContract, err := contracts.NewDisputeGameFactoryContractWithSearch(
+		ctx,
+		s.metrics,
+		cfg.GameFactoryAddress,
+		batching.NewMultiCaller(s.l1RPC, batching.DefaultBatchSize),
+		cfg.GameTypes,
+		cfg.GameDiscoveryPageSize,
+	)
 	if err != nil {
 		return fmt.Errorf("failed to create factory contract: %w", err)
 	}

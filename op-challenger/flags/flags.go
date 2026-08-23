@@ -237,6 +237,12 @@ var (
 		EnvVars: prefixEnvVars("GAME_WINDOW"),
 		Value:   config.DefaultGameWindow,
 	}
+	GameDiscoveryPageSizeFlag = &cli.Uint64Flag{
+		Name: "game-discovery-page-size",
+		Usage: "Use bounded findLatestGames pages for configured game types instead of scanning every gameAtIndex. " +
+			"Zero retains legacy discovery; the maximum is 128.",
+		EnvVars: prefixEnvVars("GAME_DISCOVERY_PAGE_SIZE"),
+	}
 	SelectiveClaimResolutionFlag = &cli.BoolFlag{
 		Name:    "selective-claim-resolution",
 		Usage:   "Only resolve claims for the configured claimants",
@@ -295,6 +301,7 @@ var optionalFlags = []cli.Flag{
 	CannonKonaPreStateFlag,
 	CannonKonaL2CustomFlag,
 	GameWindowFlag,
+	GameDiscoveryPageSizeFlag,
 	SelectiveClaimResolutionFlag,
 	UnsafeAllowInvalidPrestate,
 	ResponseDelayFlag,
@@ -545,6 +552,15 @@ func NewConfigFromCLI(ctx *cli.Context, logger log.Logger) (*config.Config, erro
 	if maxConcurrency == 0 {
 		return nil, fmt.Errorf("%v must not be 0", MaxConcurrencyFlag.Name)
 	}
+	gameDiscoveryPageSize := ctx.Uint64(GameDiscoveryPageSizeFlag.Name)
+	if gameDiscoveryPageSize > config.MaxGameDiscoveryPageSize {
+		return nil, fmt.Errorf(
+			"%w: %d > %d",
+			config.ErrGameDiscoveryPageSizeTooLarge,
+			gameDiscoveryPageSize,
+			config.MaxGameDiscoveryPageSize,
+		)
+	}
 	var claimants []common.Address
 	if ctx.IsSet(AdditionalBondClaimants.Name) {
 		for _, addrStr := range ctx.StringSlice(AdditionalBondClaimants.Name) {
@@ -589,6 +605,7 @@ func NewConfigFromCLI(ctx *cli.Context, logger log.Logger) (*config.Config, erro
 		GameFactoryAddress:      gameFactoryAddress,
 		GameAllowlist:           allowedGames,
 		GameWindow:              ctx.Duration(GameWindowFlag.Name),
+		GameDiscoveryPageSize:   gameDiscoveryPageSize,
 		MaxConcurrency:          maxConcurrency,
 		L2Rpcs:                  l2Rpcs,
 		MaxPendingTx:            ctx.Uint64(MaxPendingTransactionsFlag.Name),

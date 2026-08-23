@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sort"
 
 	"github.com/ethereum-optimism/optimism/op-challenger/game/fault/contracts/gameargs"
 	"github.com/ethereum-optimism/optimism/op-challenger/game/fault/contracts/metrics"
@@ -23,13 +24,14 @@ import (
 )
 
 const (
-	methodGameCount   = "gameCount"
-	methodGameAtIndex = "gameAtIndex"
-	methodGameImpls   = "gameImpls"
-	methodGameArgs    = "gameArgs"
-	methodInitBonds   = "initBonds"
-	methodCreateGame  = "create"
-	methodGames       = "games"
+	methodGameCount       = "gameCount"
+	methodGameAtIndex     = "gameAtIndex"
+	methodFindLatestGames = "findLatestGames"
+	methodGameImpls       = "gameImpls"
+	methodGameArgs        = "gameArgs"
+	methodInitBonds       = "initBonds"
+	methodCreateGame      = "create"
+	methodGames           = "games"
 
 	eventDisputeGameCreated = "DisputeGameCreated"
 )
@@ -56,38 +58,69 @@ func getGameArgsNoOp(_ context.Context, _ *batching.MultiCaller, _ rpcblock.Bloc
 }
 
 type DisputeGameFactoryContract struct {
-	metrics     metrics.ContractMetricer
-	multiCaller *batching.MultiCaller
-	contract    *batching.BoundContract
-	abi         *abi.ABI
+	metrics               metrics.ContractMetricer
+	multiCaller           *batching.MultiCaller
+	contract              *batching.BoundContract
+	abi                   *abi.ABI
+	gameTypes             []gameTypes.GameType
+	gameDiscoveryPageSize uint64
 
 	// getGameArgs supports the gameArgs call to the contract which is only supported from v1.3.0 onwards
 	getGameArgs gameArgsFunc
 }
 
+type gameSearchResult struct {
+	Index     *big.Int
+	Metadata  [32]byte
+	Timestamp uint64
+	RootClaim [32]byte
+	ExtraData []byte
+}
+
 func NewDisputeGameFactoryContract(ctx context.Context, m metrics.ContractMetricer, addr common.Address, caller *batching.MultiCaller) (*DisputeGameFactoryContract, error) {
+	return NewDisputeGameFactoryContractWithSearch(ctx, m, addr, caller, nil, 0)
+}
+
+func NewDisputeGameFactoryContractWithSearch(
+	ctx context.Context,
+	m metrics.ContractMetricer,
+	addr common.Address,
+	caller *batching.MultiCaller,
+	configuredGameTypes []gameTypes.GameType,
+	pageSize uint64,
+) (*DisputeGameFactoryContract, error) {
 	factoryAbi := snapshots.LoadDisputeGameFactoryABI()
 
 	var builder VersionedBuilder[*DisputeGameFactoryContract]
 	preGameArgsFactory := func() (*DisputeGameFactoryContract, error) {
 		legacyAbi := mustParseAbi(disputeGameFactoryAbi120)
-		return newDisputeGameFactoryContract(m, addr, caller, legacyAbi, getGameArgsNoOp), nil
+		return newDisputeGameFactoryContract(m, addr, caller, legacyAbi, getGameArgsNoOp, configuredGameTypes, pageSize), nil
 	}
 	builder.AddVersion(1, 0, preGameArgsFactory)
 	builder.AddVersion(1, 1, preGameArgsFactory)
 	builder.AddVersion(1, 2, preGameArgsFactory)
 	return builder.Build(ctx, caller, factoryAbi, addr, func() (*DisputeGameFactoryContract, error) {
-		return newDisputeGameFactoryContract(m, addr, caller, factoryAbi, getGameArgsLatest), nil
+		return newDisputeGameFactoryContract(m, addr, caller, factoryAbi, getGameArgsLatest, configuredGameTypes, pageSize), nil
 	})
 }
 
-func newDisputeGameFactoryContract(m metrics.ContractMetricer, addr common.Address, caller *batching.MultiCaller, factoryAbi *abi.ABI, getGameArgs gameArgsFunc) *DisputeGameFactoryContract {
+func newDisputeGameFactoryContract(
+	m metrics.ContractMetricer,
+	addr common.Address,
+	caller *batching.MultiCaller,
+	factoryAbi *abi.ABI,
+	getGameArgs gameArgsFunc,
+	configuredGameTypes []gameTypes.GameType,
+	pageSize uint64,
+) *DisputeGameFactoryContract {
 	return &DisputeGameFactoryContract{
-		metrics:     m,
-		multiCaller: caller,
-		contract:    batching.NewBoundContract(factoryAbi, addr),
-		abi:         factoryAbi,
-		getGameArgs: getGameArgs,
+		metrics:               m,
+		multiCaller:           caller,
+		contract:              batching.NewBoundContract(factoryAbi, addr),
+		abi:                   factoryAbi,
+		getGameArgs:           getGameArgs,
+		gameTypes:             append([]gameTypes.GameType(nil), configuredGameTypes...),
+		gameDiscoveryPageSize: pageSize,
 	}
 }
 
@@ -203,6 +236,9 @@ func (f *DisputeGameFactoryContract) faultDisputeGameForType(ctx context.Context
 
 func (f *DisputeGameFactoryContract) GetGamesAtOrAfter(ctx context.Context, blockHash common.Hash, earliestTimestamp uint64) ([]gameTypes.GameMetadata, error) {
 	defer f.metrics.StartContractRequest("GetGamesAtOrAfter")()
+	if f.gameDiscoveryPageSize > 0 {
+		return f.getGamesAtOrAfterByType(ctx, blockHash, earliestTimestamp)
+	}
 	count, err := f.GetGameCount(ctx, blockHash)
 	if err != nil {
 		return nil, err
@@ -244,6 +280,108 @@ func (f *DisputeGameFactoryContract) GetGamesAtOrAfter(ctx context.Context, bloc
 		}
 		rangeEnd = rangeStart
 	}
+}
+
+func (f *DisputeGameFactoryContract) getGamesAtOrAfterByType(
+	ctx context.Context,
+	blockHash common.Hash,
+	earliestTimestamp uint64,
+) ([]gameTypes.GameMetadata, error) {
+	count, err := f.GetGameCount(ctx, blockHash)
+	if err != nil || count == 0 {
+		return nil, err
+	}
+
+	seenTypes := make(map[gameTypes.GameType]struct{}, len(f.gameTypes))
+	var games []gameTypes.GameMetadata
+	for _, gameType := range f.gameTypes {
+		if _, seen := seenTypes[gameType]; seen {
+			continue
+		}
+		seenTypes[gameType] = struct{}{}
+
+		start := count - 1
+		previousTimestamp := ^uint64(0)
+		for {
+			result, err := f.multiCaller.SingleCall(
+				ctx,
+				rpcblock.ByHash(blockHash),
+				f.contract.Call(methodFindLatestGames, gameType, new(big.Int).SetUint64(start), new(big.Int).SetUint64(f.gameDiscoveryPageSize)),
+			)
+			if err != nil {
+				return nil, fmt.Errorf("failed to fetch type %v games from index %d: %w", gameType, start, err)
+			}
+
+			var page []gameSearchResult
+			result.GetStruct(0, &page)
+			if uint64(len(page)) > f.gameDiscoveryPageSize {
+				return nil, fmt.Errorf("findLatestGames returned %d results for page size %d", len(page), f.gameDiscoveryPageSize)
+			}
+			if len(page) == 0 {
+				break
+			}
+
+			decodedPage := make([]gameTypes.GameMetadata, 0, len(page))
+			previousIndex := start
+			first := true
+			for _, item := range page {
+				game, err := decodeSearchResult(item, gameType)
+				if err != nil {
+					return nil, err
+				}
+				if game.Index > start || (!first && game.Index >= previousIndex) {
+					return nil, fmt.Errorf("findLatestGames returned non-descending index %d after %d", game.Index, previousIndex)
+				}
+				if game.Timestamp > previousTimestamp {
+					return nil, fmt.Errorf("findLatestGames returned non-descending timestamp %d after %d", game.Timestamp, previousTimestamp)
+				}
+				first = false
+				previousIndex = game.Index
+				previousTimestamp = game.Timestamp
+				decodedPage = append(decodedPage, game)
+			}
+
+			stop := false
+			for _, game := range decodedPage {
+				if game.Timestamp < earliestTimestamp {
+					stop = true
+					break
+				}
+				games = append(games, game)
+			}
+
+			lastIndex := decodedPage[len(decodedPage)-1].Index
+			if stop || lastIndex == 0 || uint64(len(page)) < f.gameDiscoveryPageSize {
+				break
+			}
+			start = lastIndex - 1
+		}
+	}
+
+	sort.Slice(games, func(i, j int) bool {
+		return games[i].Index > games[j].Index
+	})
+	return games, nil
+}
+
+func decodeSearchResult(item gameSearchResult, expectedType gameTypes.GameType) (gameTypes.GameMetadata, error) {
+	if item.Index == nil || !item.Index.IsUint64() {
+		return gameTypes.GameMetadata{}, fmt.Errorf("findLatestGames returned invalid index: %v", item.Index)
+	}
+	gameType := binary.BigEndian.Uint32(item.Metadata[:4])
+	timestamp := binary.BigEndian.Uint64(item.Metadata[4:12])
+	if gameType != uint32(expectedType) {
+		return gameTypes.GameMetadata{}, fmt.Errorf("findLatestGames returned game type %d while querying %d", gameType, expectedType)
+	}
+	if timestamp != item.Timestamp {
+		return gameTypes.GameMetadata{}, fmt.Errorf("findLatestGames timestamp mismatch: metadata=%d result=%d", timestamp, item.Timestamp)
+	}
+	return gameTypes.GameMetadata{
+		Index:     item.Index.Uint64(),
+		GameType:  gameType,
+		Timestamp: timestamp,
+		Proxy:     common.BytesToAddress(item.Metadata[12:]),
+	}, nil
 }
 
 func (f *DisputeGameFactoryContract) GetAllGames(ctx context.Context, blockHash common.Hash) ([]gameTypes.GameMetadata, error) {

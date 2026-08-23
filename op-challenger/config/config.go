@@ -33,6 +33,7 @@ var (
 	ErrMissingCannonKonaSnapshotFreq     = errors.New("missing cannon kona snapshot freq")
 	ErrMissingCannonKonaInfoFreq         = errors.New("missing cannon kona info freq")
 	ErrMissingDepsetConfig               = errors.New("missing network or depset config path")
+	ErrGameDiscoveryPageSizeTooLarge     = errors.New("game discovery page size exceeds maximum")
 
 	ErrMissingRollupRpc = errors.New("missing rollup rpc url")
 	ErrMissingSuperRpc  = errors.New("missing super rpc url")
@@ -51,23 +52,25 @@ const (
 	DefaultMaxPendingTx       = 10
 	DefaultResponseDelay      = 0 // No delay by default
 	DefaultResponseDelayAfter = 0 // Apply delay from first response by default
+	MaxGameDiscoveryPageSize  = uint64(128)
 )
 
 // Config is a well typed config that is parsed from the CLI params.
 // This also contains config options for auxiliary services.
 // It is used to initialize the challenger.
 type Config struct {
-	L1EthRpc             string                  // L1 RPC Url
-	L1RPCKind            sources.RPCProviderKind // L1 RPC kind
-	L1Beacon             string                  // L1 Beacon API Url
-	GameFactoryAddress   common.Address          // Address of the dispute game factory
-	GameAllowlist        []common.Address        // Allowlist of fault game addresses
-	GameWindow           time.Duration           // Maximum time duration to look for games to progress
-	Datadir              string                  // Data Directory
-	MaxConcurrency       uint                    // Maximum number of threads to use when progressing games
-	PollInterval         time.Duration           // Polling interval for latest-block subscription when using an HTTP RPC provider
-	AllowInvalidPrestate bool                    // Whether to allow responding to games where the prestate does not match
-	MinUpdateInterval    time.Duration           // Minimum duration the L1 head block time must advance before scheduling a new update cycle
+	L1EthRpc              string                  // L1 RPC Url
+	L1RPCKind             sources.RPCProviderKind // L1 RPC kind
+	L1Beacon              string                  // L1 Beacon API Url
+	GameFactoryAddress    common.Address          // Address of the dispute game factory
+	GameAllowlist         []common.Address        // Allowlist of fault game addresses
+	GameWindow            time.Duration           // Maximum time duration to look for games to progress
+	GameDiscoveryPageSize uint64                  // Page size for type-filtered findLatestGames discovery (0 uses legacy gameAtIndex scanning)
+	Datadir               string                  // Data Directory
+	MaxConcurrency        uint                    // Maximum number of threads to use when progressing games
+	PollInterval          time.Duration           // Polling interval for latest-block subscription when using an HTTP RPC provider
+	AllowInvalidPrestate  bool                    // Whether to allow responding to games where the prestate does not match
+	MinUpdateInterval     time.Duration           // Minimum duration the L1 head block time must advance before scheduling a new update cycle
 
 	AdditionalBondClaimants []common.Address // List of addresses to claim bonds for in addition to the tx manager sender
 
@@ -219,6 +222,9 @@ func (c Config) GameTypeEnabled(t gameTypes.GameType) bool {
 }
 
 func (c Config) Check() error {
+	if c.GameDiscoveryPageSize > MaxGameDiscoveryPageSize {
+		return fmt.Errorf("%w: %d > %d", ErrGameDiscoveryPageSizeTooLarge, c.GameDiscoveryPageSize, MaxGameDiscoveryPageSize)
+	}
 	if c.L1EthRpc == "" {
 		return ErrMissingL1EthRPC
 	}
