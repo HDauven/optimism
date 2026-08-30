@@ -316,6 +316,7 @@ abstract contract StandardBridge is Initializable {
         internal
     {
         require(msg.value == _amount, "StandardBridge: bridging ETH must include sufficient ETH value");
+        _validateBridgeETHInitiation(_to, _extraData);
 
         // Emit the correct events. By default this will be _amount, but child
         // contracts may override this function in order to emit legacy events as well.
@@ -356,8 +357,11 @@ abstract contract StandardBridge is Initializable {
                 "StandardBridge: wrong remote token for Optimism Mintable ERC20 local token"
             );
 
+            _validateBridgeERC20Initiation(_extraData);
+
             IOptimismMintableERC20(_localToken).burn(_from, _amount);
         } else {
+            _validateBridgeERC20Initiation(_extraData);
             IERC20(_localToken).safeTransferFrom(_from, address(this), _amount);
             deposits[_localToken][_remoteToken] = deposits[_localToken][_remoteToken] + _amount;
         }
@@ -383,6 +387,12 @@ abstract contract StandardBridge is Initializable {
             _minGasLimit: _minGasLimit
         });
     }
+
+    /// @notice Hook for chain-specific validation before an ETH bridge initiation commits value.
+    function _validateBridgeETHInitiation(address, bytes memory) internal view virtual { }
+
+    /// @notice Hook for chain-specific validation before an ERC-20 bridge initiation commits value.
+    function _validateBridgeERC20Initiation(bytes memory) internal view virtual { }
 
     /// @notice Checks if a given address is an OptimismMintableERC20. Not perfect, but good enough.
     ///         Just the way we like it.

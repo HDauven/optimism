@@ -15,6 +15,7 @@ import { Predeploys } from "src/libraries/Predeploys.sol";
 import { Hashing } from "src/libraries/Hashing.sol";
 import { Types } from "src/libraries/Types.sol";
 import { Features } from "src/libraries/Features.sol";
+import { DuskAssetRecipient } from "src/libraries/DuskAssetRecipient.sol";
 
 // Interfaces
 import { ICrossDomainMessenger } from "interfaces/universal/ICrossDomainMessenger.sol";
@@ -26,14 +27,40 @@ import { IL2StandardBridge } from "interfaces/L2/IL2StandardBridge.sol";
 /// @title L2StandardBridge_TestInit
 /// @notice Reusable test initialization for `L2StandardBridge` tests.
 abstract contract L2StandardBridge_TestInit is CommonTest {
+    function _validContractRecipient() internal pure returns (bytes memory) {
+        return hex"0201011111111111111111111111111111111111111111111111111111111111111111";
+    }
+
+    function _validExternalRecipient() internal pure returns (bytes memory) {
+        return bytes.concat(
+            hex"020200",
+            hex"00000000000000000000000000000000024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8",
+            hex"0000000000000000000000000000000013e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e",
+            hex"000000000000000000000000000000000ce5d527727d6e118cc9cdc6da2e351aadfd9baa8cbdd3a76d429a695160d12c923ac9cc3baca289e193548608b82801",
+            hex"000000000000000000000000000000000606c4a02ea734cc32acd2b02bc28b99cb3e287e85a763af267492ab572e99ab3f370d275cec1da1aaa9075ff05f79be"
+        );
+    }
+
+    function _mockValidExternalRecipient(bytes memory _recipient) internal {
+        bytes memory input = new bytes(288);
+        bytes memory output = new bytes(256);
+        for (uint256 i; i < 256; i++) {
+            input[i] = _recipient[i + 3];
+            output[i] = _recipient[i + 3];
+        }
+        input[287] = bytes1(0x01);
+        vm.mockCall(address(0x0e), input, output);
+    }
+
     /// @notice Sets up expected calls and emits for a successful ERC20 withdrawal.
     function _preBridgeERC20(bool _isLegacy, address _l2Token) internal {
+        bytes memory extraData = _validContractRecipient();
         // Alice has 100 L2Token
         deal(_l2Token, alice, 100, true);
         assertEq(ERC20(_l2Token).balanceOf(alice), 100);
         uint256 nonce = l2CrossDomainMessenger.messageNonce();
         bytes memory message =
-            abi.encodeCall(IStandardBridge.finalizeBridgeERC20, (address(L1Token), _l2Token, alice, alice, 100, hex""));
+            abi.encodeCall(IStandardBridge.finalizeBridgeERC20, (address(L1Token), _l2Token, alice, alice, 100, extraData));
         uint64 baseGas = l2CrossDomainMessenger.baseGas(message, 1000);
         bytes memory withdrawalData = abi.encodeCall(
             ICrossDomainMessenger.relayMessage,
@@ -52,12 +79,12 @@ abstract contract L2StandardBridge_TestInit is CommonTest {
 
         if (_isLegacy) {
             vm.expectCall(
-                address(l2StandardBridge), abi.encodeCall(l2StandardBridge.withdraw, (_l2Token, 100, 1000, hex""))
+                address(l2StandardBridge), abi.encodeCall(l2StandardBridge.withdraw, (_l2Token, 100, 1000, extraData))
             );
         } else {
             vm.expectCall(
                 address(l2StandardBridge),
-                abi.encodeCall(l2StandardBridge.bridgeERC20, (_l2Token, address(L1Token), 100, 1000, hex""))
+                abi.encodeCall(l2StandardBridge.bridgeERC20, (_l2Token, address(L1Token), 100, 1000, extraData))
             );
         }
 
@@ -77,10 +104,10 @@ abstract contract L2StandardBridge_TestInit is CommonTest {
         vm.expectCall(_l2Token, abi.encodeCall(OptimismMintableERC20.burn, (alice, 100)));
 
         vm.expectEmit(true, true, true, true);
-        emit WithdrawalInitiated(address(L1Token), _l2Token, alice, alice, 100, hex"");
+        emit WithdrawalInitiated(address(L1Token), _l2Token, alice, alice, 100, extraData);
 
         vm.expectEmit(true, true, true, true);
-        emit ERC20BridgeInitiated(_l2Token, address(L1Token), alice, alice, 100, hex"");
+        emit ERC20BridgeInitiated(_l2Token, address(L1Token), alice, alice, 100, extraData);
 
         vm.expectEmit(true, true, true, true);
         emit MessagePassed(
@@ -109,11 +136,12 @@ abstract contract L2StandardBridge_TestInit is CommonTest {
     /// @dev `withdrawTo` and `bridgeERC20To` should behave the same when transferring ERC20 tokens
     ///      so they should share the same setup and expectEmit calls
     function _preBridgeERC20To(bool _isLegacy, address _l2Token) internal {
+        bytes memory extraData = _validContractRecipient();
         deal(_l2Token, alice, 100, true);
         assertEq(L2Token.balanceOf(alice), 100);
         uint256 nonce = l2CrossDomainMessenger.messageNonce();
         bytes memory message =
-            abi.encodeCall(IStandardBridge.finalizeBridgeERC20, (address(L1Token), _l2Token, alice, bob, 100, hex""));
+            abi.encodeCall(IStandardBridge.finalizeBridgeERC20, (address(L1Token), _l2Token, alice, bob, 100, extraData));
         uint64 baseGas = l2CrossDomainMessenger.baseGas(message, 1000);
         bytes memory withdrawalData = abi.encodeCall(
             ICrossDomainMessenger.relayMessage,
@@ -131,10 +159,10 @@ abstract contract L2StandardBridge_TestInit is CommonTest {
         );
 
         vm.expectEmit(address(l2StandardBridge));
-        emit WithdrawalInitiated(address(L1Token), _l2Token, alice, bob, 100, hex"");
+        emit WithdrawalInitiated(address(L1Token), _l2Token, alice, bob, 100, extraData);
 
         vm.expectEmit(address(l2StandardBridge));
-        emit ERC20BridgeInitiated(_l2Token, address(L1Token), alice, bob, 100, hex"");
+        emit ERC20BridgeInitiated(_l2Token, address(L1Token), alice, bob, 100, extraData);
 
         vm.expectEmit(address(l2ToL1MessagePasser));
         emit MessagePassed(
@@ -158,12 +186,12 @@ abstract contract L2StandardBridge_TestInit is CommonTest {
         if (_isLegacy) {
             vm.expectCall(
                 address(l2StandardBridge),
-                abi.encodeCall(l2StandardBridge.withdrawTo, (_l2Token, bob, 100, 1000, hex""))
+                abi.encodeCall(l2StandardBridge.withdrawTo, (_l2Token, bob, 100, 1000, extraData))
             );
         } else {
             vm.expectCall(
                 address(l2StandardBridge),
-                abi.encodeCall(l2StandardBridge.bridgeERC20To, (_l2Token, address(L1Token), bob, 100, 1000, hex""))
+                abi.encodeCall(l2StandardBridge.bridgeERC20To, (_l2Token, address(L1Token), bob, 100, 1000, extraData))
             );
         }
 
@@ -231,88 +259,13 @@ contract L2StandardBridge_Initialize_Test is L2StandardBridge_TestInit {
 /// @title L2StandardBridge_Receive_Test
 /// @notice Tests the `receive` function of the `L2StandardBridge` contract.
 contract L2StandardBridge_Receive_Test is L2StandardBridge_TestInit {
-    /// @notice Tests that the bridge receives ETH and successfully initiates a withdrawal.
-    function test_receive_succeeds() external {
-        skipIfSysFeatureEnabled(Features.CUSTOM_GAS_TOKEN);
+    /// @notice Direct ETH sends cannot carry the mandatory Dusk recipient metadata.
+    function test_receive_reverts() external {
+        vm.prank(alice, alice);
+        (bool success, bytes memory returnData) = address(l2StandardBridge).call{ value: 100 }(hex"");
+        assertFalse(success);
+        assertEq(bytes4(returnData), DuskAssetRecipient.InvalidDuskAssetRecipient.selector);
         assertEq(address(l2ToL1MessagePasser).balance, 0);
-        uint256 nonce = l2CrossDomainMessenger.messageNonce();
-
-        bytes memory message = abi.encodeCall(IStandardBridge.finalizeBridgeETH, (alice, alice, 100, hex""));
-        uint64 baseGas = l2CrossDomainMessenger.baseGas(message, 200_000);
-        bytes memory withdrawalData = abi.encodeCall(
-            ICrossDomainMessenger.relayMessage,
-            (nonce, address(l2StandardBridge), address(l1StandardBridge), 100, 200_000, message)
-        );
-        bytes32 withdrawalHash = Hashing.hashWithdrawal(
-            Types.WithdrawalTransaction({
-                nonce: nonce,
-                sender: address(l2CrossDomainMessenger),
-                target: address(l1CrossDomainMessenger),
-                value: 100,
-                gasLimit: baseGas,
-                data: withdrawalData
-            })
-        );
-
-        vm.expectEmit(true, true, true, true);
-        emit WithdrawalInitiated(address(0), Predeploys.LEGACY_ERC20_ETH, alice, alice, 100, hex"");
-
-        vm.expectEmit(true, true, true, true);
-        emit ETHBridgeInitiated(alice, alice, 100, hex"");
-
-        // L2ToL1MessagePasser will emit a MessagePassed event
-        vm.expectEmit(address(l2ToL1MessagePasser));
-        emit MessagePassed(
-            nonce,
-            address(l2CrossDomainMessenger),
-            address(l1CrossDomainMessenger),
-            100,
-            baseGas,
-            withdrawalData,
-            withdrawalHash
-        );
-
-        // SentMessage event emitted by the CrossDomainMessenger
-        vm.expectEmit(address(l2CrossDomainMessenger));
-        emit SentMessage(address(l1StandardBridge), address(l2StandardBridge), message, nonce, 200_000);
-
-        // SentMessageExtension1 event emitted by the CrossDomainMessenger
-        vm.expectEmit(address(l2CrossDomainMessenger));
-        emit SentMessageExtension1(address(l2StandardBridge), 100);
-
-        vm.expectCall(
-            address(l2CrossDomainMessenger),
-            abi.encodeCall(
-                ICrossDomainMessenger.sendMessage,
-                (address(l1StandardBridge), message, 200_000) // StandardBridge's RECEIVE_DEFAULT_GAS_LIMIT
-            )
-        );
-
-        vm.expectCall(
-            Predeploys.L2_TO_L1_MESSAGE_PASSER,
-            abi.encodeCall(
-                IL2ToL1MessagePasser.initiateWithdrawal, (address(l1CrossDomainMessenger), baseGas, withdrawalData)
-            )
-        );
-
-        vm.prank(alice, alice);
-        (bool success,) = address(l2StandardBridge).call{ value: 100 }(hex"");
-        assertEq(success, true);
-        assertEq(address(l2ToL1MessagePasser).balance, 100);
-    }
-
-    /// @notice Tests that receive reverts when custom gas token is enabled and value is sent.
-    function testFuzz_receive_withCustomGasToken_reverts(uint256 _value) external {
-        skipIfSysFeatureDisabled(Features.CUSTOM_GAS_TOKEN);
-
-        _value = bound(_value, 1, type(uint128).max);
-        vm.deal(alice, _value);
-
-        vm.prank(alice, alice);
-        vm.expectRevert(IL2ToL1MessagePasserCGT.L2ToL1MessagePasserCGT_NotAllowedOnCGTMode.selector);
-
-        (bool revertsAsExpected,) = address(l2StandardBridge).call{ value: _value }(hex"");
-        assertTrue(revertsAsExpected, "expectRevert: call did not revert");
     }
 }
 
@@ -344,6 +297,9 @@ contract L2StandardBridge_Withdraw_Test is L2StandardBridge_TestInit {
         assertTrue(alice.balance >= 100);
         assertEq(Predeploys.L2_TO_L1_MESSAGE_PASSER.balance, 0);
 
+        bytes memory extraData = _validExternalRecipient();
+        _mockValidExternalRecipient(extraData);
+
         vm.expectEmit(address(l2StandardBridge));
         emit WithdrawalInitiated({
             l1Token: address(0),
@@ -351,18 +307,18 @@ contract L2StandardBridge_Withdraw_Test is L2StandardBridge_TestInit {
             from: alice,
             to: alice,
             amount: 100,
-            data: hex""
+            data: extraData
         });
 
         vm.expectEmit(address(l2StandardBridge));
-        emit ETHBridgeInitiated({ from: alice, to: alice, amount: 100, data: hex"" });
+        emit ETHBridgeInitiated({ from: alice, to: alice, amount: 100, data: extraData });
 
         vm.prank(alice, alice);
         l2StandardBridge.withdraw{ value: 100 }({
             _l2Token: Predeploys.LEGACY_ERC20_ETH,
             _amount: 100,
             _minGasLimit: 1000,
-            _extraData: hex""
+            _extraData: extraData
         });
 
         assertEq(Predeploys.L2_TO_L1_MESSAGE_PASSER.balance, 100);
@@ -372,14 +328,14 @@ contract L2StandardBridge_Withdraw_Test is L2StandardBridge_TestInit {
     ///         a withdrawal with `Withdrawer.initiateWithdrawal`.
     function test_withdraw_withdrawingERC20_succeeds() external {
         _preBridgeERC20({ _isLegacy: true, _l2Token: address(L2Token) });
-        l2StandardBridge.withdraw(address(L2Token), 100, 1000, hex"");
+        l2StandardBridge.withdraw(address(L2Token), 100, 1000, _validContractRecipient());
 
         assertEq(L2Token.balanceOf(alice), 0);
     }
 
     function test_withdrawLegacyERC20_succeeds() external {
         _preBridgeERC20({ _isLegacy: true, _l2Token: address(LegacyL2Token) });
-        l2StandardBridge.withdraw(address(LegacyL2Token), 100, 1000, hex"");
+        l2StandardBridge.withdraw(address(LegacyL2Token), 100, 1000, _validContractRecipient());
 
         assertEq(L2Token.balanceOf(alice), 0);
     }
@@ -401,7 +357,9 @@ contract L2StandardBridge_Withdraw_Test is L2StandardBridge_TestInit {
 
         vm.prank(alice, alice);
         vm.expectRevert(IL2ToL1MessagePasserCGT.L2ToL1MessagePasserCGT_NotAllowedOnCGTMode.selector);
-        l2StandardBridge.withdraw{ value: _value }(Predeploys.LEGACY_ERC20_ETH, _value, _minGasLimit, hex"");
+        bytes memory extraData = _validExternalRecipient();
+        _mockValidExternalRecipient(extraData);
+        l2StandardBridge.withdraw{ value: _value }(Predeploys.LEGACY_ERC20_ETH, _value, _minGasLimit, extraData);
     }
 }
 
@@ -421,7 +379,7 @@ contract L2StandardBridge_WithdrawTo_Test is L2StandardBridge_TestInit {
     ///         initiates a withdrawal with `Withdrawer.initiateWithdrawal`.
     function test_withdrawTo_withdrawingERC20_succeeds() external {
         _preBridgeERC20To({ _isLegacy: true, _l2Token: address(L2Token) });
-        l2StandardBridge.withdrawTo(address(L2Token), bob, 100, 1000, hex"");
+        l2StandardBridge.withdrawTo(address(L2Token), bob, 100, 1000, _validContractRecipient());
 
         assertEq(L2Token.balanceOf(alice), 0);
     }
@@ -441,9 +399,52 @@ contract L2StandardBridge_Uncategorized_Test is L2StandardBridge_TestInit {
     ///         initiates a withdrawal with `Withdrawer.initiateWithdrawal`.
     function test_bridgeERC20_succeeds() external {
         _preBridgeERC20({ _isLegacy: false, _l2Token: address(L2Token) });
-        l2StandardBridge.bridgeERC20(address(L2Token), address(L1Token), 100, 1000, hex"");
+        l2StandardBridge.bridgeERC20(address(L2Token), address(L1Token), 100, 1000, _validContractRecipient());
 
         assertEq(L2Token.balanceOf(alice), 0);
+    }
+
+    function test_bridgeERC20_missingDuskRecipient_revertsBeforeBurn() external {
+        deal(address(L2Token), alice, 100, true);
+
+        vm.prank(alice, alice);
+        vm.expectRevert(DuskAssetRecipient.InvalidDuskAssetRecipient.selector);
+        l2StandardBridge.bridgeERC20(address(L2Token), address(L1Token), 100, 1000, hex"");
+
+        assertEq(L2Token.balanceOf(alice), 100);
+    }
+
+    function test_bridgeETH_missingDuskRecipient_revertsBeforeSubmission() external {
+        skipIfSysFeatureEnabled(Features.CUSTOM_GAS_TOKEN);
+
+        vm.prank(alice, alice);
+        vm.expectRevert(DuskAssetRecipient.InvalidDuskAssetRecipient.selector);
+        l2StandardBridge.bridgeETH{ value: 100 }(1000, hex"");
+
+        assertEq(address(l2ToL1MessagePasser).balance, 0);
+    }
+
+    function test_bridgeETH_nativeCreditRecipientMismatch_revertsBeforeSubmission() external {
+        skipIfSysFeatureEnabled(Features.CUSTOM_GAS_TOKEN);
+        bytes memory extraData = abi.encodePacked(bytes2(0x2001), bytes32(uint256(1)), hex"1234");
+
+        vm.prank(alice, alice);
+        vm.expectRevert(DuskAssetRecipient.InvalidDuskAssetRecipient.selector);
+        l2StandardBridge.bridgeETHTo{ value: 100 }(bob, 1000, extraData);
+
+        assertEq(address(l2ToL1MessagePasser).balance, 0);
+    }
+
+    function test_bridgeETH_nativeCreditRecipient_succeeds() external {
+        skipIfSysFeatureEnabled(Features.CUSTOM_GAS_TOKEN);
+        bytes32 contractId = bytes32(uint256(1));
+        address recipient = address(uint160(uint256(keccak256(abi.encodePacked(contractId)))));
+        bytes memory extraData = abi.encodePacked(bytes2(0x2001), contractId, hex"1234");
+
+        vm.prank(alice, alice);
+        l2StandardBridge.bridgeETHTo{ value: 100 }(recipient, 1000, extraData);
+
+        assertEq(address(l2ToL1MessagePasser).balance, 100);
     }
 
     function test_bridgeERC20_isNotCorrectTokenPair_reverts() external {
@@ -454,7 +455,7 @@ contract L2StandardBridge_Uncategorized_Test is L2StandardBridge_TestInit {
 
     function test_bridgeLegacyERC20_succeeds() external {
         _preBridgeERC20({ _isLegacy: false, _l2Token: address(LegacyL2Token) });
-        l2StandardBridge.bridgeERC20(address(LegacyL2Token), address(L1Token), 100, 1000, hex"");
+        l2StandardBridge.bridgeERC20(address(LegacyL2Token), address(L1Token), 100, 1000, _validContractRecipient());
 
         assertEq(L2Token.balanceOf(alice), 0);
     }
@@ -463,7 +464,9 @@ contract L2StandardBridge_Uncategorized_Test is L2StandardBridge_TestInit {
     ///         initiates a withdrawal with `Withdrawer.initiateWithdrawal`.
     function test_bridgeERC20To_succeeds() external {
         _preBridgeERC20To({ _isLegacy: false, _l2Token: address(L2Token) });
-        l2StandardBridge.bridgeERC20To(address(L2Token), address(L1Token), bob, 100, 1000, hex"");
+        l2StandardBridge.bridgeERC20To(
+            address(L2Token), address(L1Token), bob, 100, 1000, _validContractRecipient()
+        );
         assertEq(L2Token.balanceOf(alice), 0);
     }
 
@@ -494,8 +497,10 @@ contract L2StandardBridge_Uncategorized_Test is L2StandardBridge_TestInit {
     }
 
     /// @notice Tests that bridging ETH succeeds.
-    function testFuzz_bridgeETH_succeeds(uint256 _value, uint32 _minGasLimit, bytes calldata _extraData) external {
+    function testFuzz_bridgeETH_succeeds(uint256 _value, uint32 _minGasLimit) external {
         skipIfSysFeatureEnabled(Features.CUSTOM_GAS_TOKEN);
+        bytes memory _extraData = _validExternalRecipient();
+        _mockValidExternalRecipient(_extraData);
         uint256 nonce = l2CrossDomainMessenger.messageNonce();
 
         bytes memory message = abi.encodeCall(IStandardBridge.finalizeBridgeETH, (alice, alice, _value, _extraData));
@@ -528,8 +533,10 @@ contract L2StandardBridge_Uncategorized_Test is L2StandardBridge_TestInit {
     }
 
     /// @notice Tests that bridging ETH to a different address succeeds.
-    function testFuzz_bridgeETHTo_succeeds(uint256 _value, uint32 _minGasLimit, bytes calldata _extraData) external {
+    function testFuzz_bridgeETHTo_succeeds(uint256 _value, uint32 _minGasLimit) external {
         skipIfSysFeatureEnabled(Features.CUSTOM_GAS_TOKEN);
+        bytes memory _extraData = _validExternalRecipient();
+        _mockValidExternalRecipient(_extraData);
         uint256 nonce = l2CrossDomainMessenger.messageNonce();
 
         vm.expectCall(
@@ -626,8 +633,7 @@ contract L2StandardBridge_Uncategorized_Test is L2StandardBridge_TestInit {
     /// @notice Tests that bridgeETH reverts when custom gas token is enabled and value is sent.
     function testFuzz_bridgeETH_withCustomGasToken_reverts(
         uint256 _value,
-        uint32 _minGasLimit,
-        bytes calldata _extraData
+        uint32 _minGasLimit
     )
         external
     {
@@ -635,18 +641,19 @@ contract L2StandardBridge_Uncategorized_Test is L2StandardBridge_TestInit {
 
         _value = bound(_value, 1, type(uint128).max);
         vm.deal(alice, _value);
+        bytes memory extraData = _validExternalRecipient();
+        _mockValidExternalRecipient(extraData);
 
         vm.prank(alice, alice);
         vm.expectRevert(IL2ToL1MessagePasserCGT.L2ToL1MessagePasserCGT_NotAllowedOnCGTMode.selector);
-        l2StandardBridge.bridgeETH{ value: _value }(_minGasLimit, _extraData);
+        l2StandardBridge.bridgeETH{ value: _value }(_minGasLimit, extraData);
     }
 
     /// @notice Tests that bridgeETHTo reverts when custom gas token is enabled and value is sent.
     function testFuzz_bridgeETHTo_withCustomGasToken_reverts(
         address _to,
         uint256 _value,
-        uint32 _minGasLimit,
-        bytes calldata _extraData
+        uint32 _minGasLimit
     )
         external
     {
@@ -655,9 +662,11 @@ contract L2StandardBridge_Uncategorized_Test is L2StandardBridge_TestInit {
         vm.assume(_to != address(0));
         _value = bound(_value, 1, type(uint128).max);
         vm.deal(alice, _value);
+        bytes memory extraData = _validExternalRecipient();
+        _mockValidExternalRecipient(extraData);
 
         vm.prank(alice, alice);
         vm.expectRevert(IL2ToL1MessagePasserCGT.L2ToL1MessagePasserCGT_NotAllowedOnCGTMode.selector);
-        l2StandardBridge.bridgeETHTo{ value: _value }(_to, _minGasLimit, _extraData);
+        l2StandardBridge.bridgeETHTo{ value: _value }(_to, _minGasLimit, extraData);
     }
 }

@@ -7,6 +7,7 @@ import { CommonTest } from "test/setup/CommonTest.sol";
 // Contracts
 import { ERC721 } from "@openzeppelin/contracts/token/ERC721/ERC721.sol";
 import { OptimismMintableERC721 } from "src/L2/OptimismMintableERC721.sol";
+import { DuskAssetRecipient } from "src/libraries/DuskAssetRecipient.sol";
 
 // Interfaces
 import { IL1ERC721Bridge } from "interfaces/L1/IL1ERC721Bridge.sol";
@@ -72,6 +73,10 @@ abstract contract L2ERC721Bridge_TestInit is CommonTest {
     L2ERC721Bridge_TestERC721_Harness internal remoteToken;
     uint256 internal constant tokenId = 1;
 
+    function _validContractRecipient() internal pure returns (bytes memory) {
+        return hex"0201011111111111111111111111111111111111111111111111111111111111111111";
+    }
+
     event ERC721BridgeInitiated(
         address indexed localToken,
         address indexed remoteToken,
@@ -123,13 +128,14 @@ contract L2ERC721Bridge_Constructor_Test is L2ERC721Bridge_TestInit {
 contract L2ERC721Bridge_FinalizeBridgeERC721_Test is L2ERC721Bridge_TestInit {
     /// @notice Tests that `finalizeBridgeERC721` correctly finalizes a bridged token.
     function test_finalizeBridgeERC721_succeeds() external {
+        bytes memory extraData = _validContractRecipient();
         // Bridge the token.
         vm.prank(alice, alice);
-        l2ERC721Bridge.bridgeERC721(address(localToken), address(remoteToken), tokenId, 1234, hex"5678");
+        l2ERC721Bridge.bridgeERC721(address(localToken), address(remoteToken), tokenId, 1234, extraData);
 
         // Expect an event to be emitted.
         vm.expectEmit(true, true, true, true);
-        emit ERC721BridgeFinalized(address(localToken), address(remoteToken), alice, alice, tokenId, hex"5678");
+        emit ERC721BridgeFinalized(address(localToken), address(remoteToken), alice, alice, tokenId, extraData);
 
         // Finalize a withdrawal.
         vm.mockCall(
@@ -138,7 +144,7 @@ contract L2ERC721Bridge_FinalizeBridgeERC721_Test is L2ERC721Bridge_TestInit {
             abi.encode(l1ERC721Bridge)
         );
         vm.prank(address(l2CrossDomainMessenger));
-        l2ERC721Bridge.finalizeBridgeERC721(address(localToken), address(remoteToken), alice, alice, tokenId, hex"5678");
+        l2ERC721Bridge.finalizeBridgeERC721(address(localToken), address(remoteToken), alice, alice, tokenId, extraData);
 
         // Token is not locked in the bridge.
         assertEq(localToken.ownerOf(tokenId), alice);
@@ -153,7 +159,9 @@ contract L2ERC721Bridge_FinalizeBridgeERC721_Test is L2ERC721Bridge_TestInit {
 
         // Bridge the non-compliant token.
         vm.prank(alice, alice);
-        l2ERC721Bridge.bridgeERC721(address(nonCompliantToken), address(0x01), tokenId, 1234, hex"5678");
+        l2ERC721Bridge.bridgeERC721(
+            address(nonCompliantToken), address(0x01), tokenId, 1234, _validContractRecipient()
+        );
 
         // Attempt to finalize the withdrawal. Should revert because the token does not claim to be
         // compliant with the `IOptimismMintableERC721` interface.
@@ -233,6 +241,7 @@ contract L2ERC721Bridge_Uncategorized_Test is L2ERC721Bridge_TestInit {
     /// @notice Tests that `bridgeERC721` correctly bridges a token and burns it on the origin
     ///         chain.
     function test_bridgeERC721_succeeds() public {
+        bytes memory extraData = _validContractRecipient();
         // Expect a call to the messenger.
         vm.expectCall(
             address(l2CrossDomainMessenger),
@@ -242,7 +251,7 @@ contract L2ERC721Bridge_Uncategorized_Test is L2ERC721Bridge_TestInit {
                     address(l1ERC721Bridge),
                     abi.encodeCall(
                         IL2ERC721Bridge.finalizeBridgeERC721,
-                        (address(remoteToken), address(localToken), alice, alice, tokenId, hex"5678")
+                        (address(remoteToken), address(localToken), alice, alice, tokenId, extraData)
                     ),
                     1234
                 )
@@ -251,11 +260,11 @@ contract L2ERC721Bridge_Uncategorized_Test is L2ERC721Bridge_TestInit {
 
         // Expect an event to be emitted.
         vm.expectEmit(true, true, true, true);
-        emit ERC721BridgeInitiated(address(localToken), address(remoteToken), alice, alice, tokenId, hex"5678");
+        emit ERC721BridgeInitiated(address(localToken), address(remoteToken), alice, alice, tokenId, extraData);
 
         // Bridge the token.
         vm.prank(alice, alice);
-        l2ERC721Bridge.bridgeERC721(address(localToken), address(remoteToken), tokenId, 1234, hex"5678");
+        l2ERC721Bridge.bridgeERC721(address(localToken), address(remoteToken), tokenId, 1234, extraData);
 
         // Token is burned.
         vm.expectRevert("ERC721: invalid token ID");
@@ -310,6 +319,7 @@ contract L2ERC721Bridge_Uncategorized_Test is L2ERC721Bridge_TestInit {
     /// @notice Tests that `bridgeERC721To` correctly bridges a token and burns it on the origin
     ///         chain.
     function test_bridgeERC721To_succeeds() external {
+        bytes memory extraData = _validContractRecipient();
         // Expect a call to the messenger.
         vm.expectCall(
             address(l2CrossDomainMessenger),
@@ -319,7 +329,7 @@ contract L2ERC721Bridge_Uncategorized_Test is L2ERC721Bridge_TestInit {
                     address(l1ERC721Bridge),
                     abi.encodeCall(
                         IL1ERC721Bridge.finalizeBridgeERC721,
-                        (address(remoteToken), address(localToken), alice, bob, tokenId, hex"5678")
+                        (address(remoteToken), address(localToken), alice, bob, tokenId, extraData)
                     ),
                     1234
                 )
@@ -328,15 +338,23 @@ contract L2ERC721Bridge_Uncategorized_Test is L2ERC721Bridge_TestInit {
 
         // Expect an event to be emitted.
         vm.expectEmit(true, true, true, true);
-        emit ERC721BridgeInitiated(address(localToken), address(remoteToken), alice, bob, tokenId, hex"5678");
+        emit ERC721BridgeInitiated(address(localToken), address(remoteToken), alice, bob, tokenId, extraData);
 
         // Bridge the token.
         vm.prank(alice);
-        l2ERC721Bridge.bridgeERC721To(address(localToken), address(remoteToken), bob, tokenId, 1234, hex"5678");
+        l2ERC721Bridge.bridgeERC721To(address(localToken), address(remoteToken), bob, tokenId, 1234, extraData);
 
         // Token is burned.
         vm.expectRevert("ERC721: invalid token ID");
         localToken.ownerOf(tokenId);
+    }
+
+    function test_bridgeERC721_missingDuskRecipient_revertsBeforeBurn() external {
+        vm.prank(alice, alice);
+        vm.expectRevert(DuskAssetRecipient.InvalidDuskAssetRecipient.selector);
+        l2ERC721Bridge.bridgeERC721(address(localToken), address(remoteToken), tokenId, 1234, hex"");
+
+        assertEq(localToken.ownerOf(tokenId), alice);
     }
 
     /// @notice Tests that `bridgeERC721To` reverts if the local token is the zero address.

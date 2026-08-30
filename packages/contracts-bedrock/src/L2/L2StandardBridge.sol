@@ -7,6 +7,7 @@ import { ProxyAdminOwnedBase } from "src/universal/ProxyAdminOwnedBase.sol";
 
 // Libraries
 import { Predeploys } from "src/libraries/Predeploys.sol";
+import { DuskAssetRecipient } from "src/libraries/DuskAssetRecipient.sol";
 
 // Interfaces
 import { ISemver } from "interfaces/universal/ISemver.sol";
@@ -58,9 +59,9 @@ contract L2StandardBridge is ProxyAdminOwnedBase, StandardBridge, ISemver {
     );
 
     /// @notice Semantic version.
-    /// @custom:semver 1.13.2
+    /// @custom:semver 1.14.0
     function version() public pure virtual returns (string memory) {
-        return "1.13.2";
+        return "1.14.0";
     }
 
     /// @notice Constructs the L2StandardBridge contract.
@@ -167,6 +168,16 @@ contract L2StandardBridge is ProxyAdminOwnedBase, StandardBridge, ISemver {
             address l1Token = OptimismMintableERC20(_l2Token).l1Token();
             _initiateBridgeERC20(_l2Token, l1Token, _from, _to, _amount, _minGasLimit, _extraData);
         }
+    }
+
+    /// @inheritdoc StandardBridge
+    function _validateBridgeETHInitiation(address _to, bytes memory _extraData) internal view override {
+        DuskAssetRecipient.validateNative(_to, _extraData);
+    }
+
+    /// @inheritdoc StandardBridge
+    function _validateBridgeERC20Initiation(bytes memory _extraData) internal view override {
+        DuskAssetRecipient.validateToken(_extraData);
     }
 
     /// @notice Emits the legacy WithdrawalInitiated event followed by the ETHBridgeInitiated event.
